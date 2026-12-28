@@ -99,7 +99,9 @@ class PassageIndex:
                     text = "".join(span["text"] for span in line["spans"]).strip()
                     if not text:
                         continue
-                    if lines and length + len(text) > 900:
+                    if lines and (re.match(r"^(?:\d+(?:\.\d+)*\s+[A-Z]|第.+[章节])", text)
+                                  or length + len(text) > 900 and (re.search(r"[.!?。！？:：]$", lines[-1])
+                                                                    or length > 1800)):
                         self.passages.append(Passage(page_number, "\n".join(lines), tuple(rects), continues=True))
                         lines, rects, length = [], [], 0
                     lines.append(text)
@@ -153,14 +155,14 @@ class PassageIndex:
             overlap = len(query.intersection(terms(title + " " + parent)))
             if not overlap:
                 continue
-            end = page + 4
+            end = max((p.page for p in self.passages), default=page)
             for next_level, _, next_page in outline[index + 1:]:
                 if next_level <= level:
                     end = next_page
                     break
             # Include a boundary page because PDF bookmarks may point to the
             # previous page when headings follow floats or continued paragraphs.
-            sections.append((overlap, page - 1, min(end, page + 5)))
+            sections.append((overlap, page - 1, end))
         if not sections:
             return ranked[:limit]
         sections.sort(reverse=True)
@@ -169,8 +171,8 @@ class PassageIndex:
         covered = set()
         for page in range(start, end + 1):
             candidates = [item for item in ranked if item.page == page]
-            if not any(len(item.text) >= 300 and
-                       len(query.intersection(terms(item.text))) >= 2 for item in candidates):
+            if not any((DEFINITION_CUE.search(item.text) or len(item.text) >= 300)
+                       and len(query.intersection(terms(item.text))) >= min(2, len(query)) for item in candidates):
                 continue
             page_passages = [item for item in self.passages if item.page == page]
             # Dense catalogs of cited systems are navigation figures, not the
@@ -187,7 +189,8 @@ class PassageIndex:
             # Multiple windows preserve formal definitions and later elaboration.
             group, size = [], 0
             for passage in page_passages:
-                if group and size + len(passage.text) > 2400:
+                if group and (re.match(r"^(?:\d+(?:\.\d+)*\s+[A-Z]|第.+[章节])", passage.text)
+                              or size + len(passage.text) > 2400):
                     selected.append(Passage(page, "\n".join(item.text for item in group),
                                             tuple(rect for item in group for rect in item.rects)))
                     group, size = [], 0
@@ -199,28 +202,27 @@ class PassageIndex:
                                         tuple(rect for item in group for rect in item.rects)))
         selected = selected[:limit]
         for passage in ranked:
-            if len(selected) >= limit:
+            if limit is not None and len(selected) >= limit:
                 break
             if (passage.page, passage.text) not in covered:
                 selected.append(passage)
-            if len(selected) >= limit:
+            if limit is not None and len(selected) >= limit:
                 break
         return selected
 
-    def context(self, question, budget, *, selection=None, quote=""):
+    def context(self, question, budget, *, selection=None, quote="", byte_limit=False):
+        size = (lambda s: len(s.encode())) if byte_limit else len
         candidates = ([selection] if selection else []) + self.ranked(
             question, selection=selection, quote=quote)
         parts, sources = [], {}
         for passage in candidates:
-            if len(sources) >= 30:
-                break
             tag = f"E{len(sources) + 1}"
             origin = "（用户手动选区）" if passage is selection else ""
             label = f"【{tag}】第 {passage.page + 1} 页{origin}\n"
-            available = budget - len(label) - 2
+            available = budget - size(label) - 2
             if available < 1:
                 break
-            if len(passage.text) > available:
+            if size(passage.text) > available:
                 if parts:
                     continue
                 if passage is selection:
@@ -228,8 +230,11 @@ class PassageIndex:
                     passage = Passage(passage.page, "见问题引用选区"[:available], passage.rects)
                 else:
                     passage = Passage(passage.page, passage.text[:available], passage.rects)
-            segment = label + passage.text + "\n\n"
+            body = passage.text.encode()[:available].decode(errors="ignore") if byte_limit else passage.text
+            if not body:
+                continue
+            segment = label + body + "\n\n"
             parts.append(segment)
             sources[tag] = {"page": passage.page, "rects": passage.rects}
-            budget -= len(segment)
+            budget -= size(segment)
         return "".join(parts), sources

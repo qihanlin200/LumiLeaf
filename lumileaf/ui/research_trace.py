@@ -746,10 +746,11 @@ class ResearchTrace(QWidget):
             description.hide()
         if expanded:
             prefix = "总" if stage.split(" · ")[-1] in ("已完成", "部分完成", "失败", "未发布", "达到调用上限", "已停止", "达到时间上限") else ""
-            fields = [
-                (prefix + name, f"{usage[key]} tokens" if key in usage else "未返回" if len(event) == 10 and event[7] else "—")
-                for name, key in (("输入", "prompt_tokens"), ("输出", "completion_tokens"))
-            ]
+            has_call = len(event) == 10 and event[7]
+            fields = []
+            if has_call or usage:
+                fields.extend((prefix + name, f"{usage[key]} tokens" if key in usage else "未返回")
+                              for name, key in (("输入", "prompt_tokens"), ("输出", "completion_tokens")))
             if "模型分析 · " in stage:
                 fields.append(("模型", stage.partition("模型分析 · ")[2]))
                 count = re.search(r"(\d+) 段证据", details)
@@ -763,22 +764,22 @@ class ResearchTrace(QWidget):
             metrics.setColumnStretch(1, 1)
             metrics.setColumnStretch(3, 1)
             badges = [text(name, "TraceDuration") for name, _ in fields]
-            width = max(badge.sizeHint().width() for badge in badges)
-            height = max(badge.sizeHint().height() for badge in badges)
+            width = max((badge.sizeHint().width() for badge in badges), default=0)
+            height = max((badge.sizeHint().height() for badge in badges), default=0)
             for metric_index, (badge, (_, value)) in enumerate(zip(badges, fields)):
                 index_row, pair = divmod(metric_index, 1 if prefix else 2)
                 badge.setFixedSize(width, height)
                 badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 metrics.addWidget(badge, index_row, pair * 2, Qt.AlignmentFlag.AlignVCenter)
                 metrics.addWidget(text(value, "TraceMuted", True), index_row, pair * 2 + 1)
-            for section in (metrics, None):
+            for section in ((metrics, None) if fields else (None,)):
                 line = QFrame()
                 line.setObjectName("TraceDivider")
                 line.setFixedHeight(1)
                 outer.addWidget(line)
                 if section is not None:
                     outer.addLayout(section)
-            if len(event) == 10 and event[7]:
+            if has_call:
                 model_detail = QPushButton("事件摘要 · 查看模型调用 ›")
                 model_detail.setObjectName("Quiet")
                 model_detail.setCursor(Qt.CursorShape.PointingHandCursor)

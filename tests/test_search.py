@@ -93,7 +93,8 @@ class SearchTests(unittest.TestCase):
                "question": "research agents", "history": "", "plan": "", "query": "research agents"}
         captured = []
 
-        def web_evidence(query, limit, emit, *, search):
+        def web_evidence(query, limit, emit, *, search, maximum, questions):
+            self.assertEqual(maximum, 10)
             search("test", start=10)
             return []
 
@@ -107,7 +108,7 @@ class SearchTests(unittest.TestCase):
                    side_effect=lambda query, **kwargs: captured.append(kwargs) or []):
             execute(run, [], {"model": "fake"}, "", "dark", RunLimit(),
                     lambda *args: None, model=model, academic=lambda query: [])
-        self.assertEqual(captured, [{"engine": "google", "start": 10}])
+        self.assertEqual(captured, [{"engine": "google", "start": 10, "timeout": 90}])
         with patch("lumileaf.research_agent.search.search_key", return_value="test-key"), \
              patch("lumileaf.research_agent.search.brightdata_zone", return_value=""):
             with self.assertRaisesRegex(ValueError, "SERP Zone"):
@@ -134,6 +135,13 @@ class SearchTests(unittest.TestCase):
                                         search=lambda query: pages, read=read)
         self.assertEqual(calls, [str(i) for i in range(5)])
         self.assertEqual(len(results), 5)
+
+    def test_web_reads_follow_configured_budget_and_deduplicate_pages(self):
+        pages = [dict(id=str(i), level="搜索摘要") for i in range(18)]
+        results = retrieve_web_evidence("question", Mock(), Mock(), maximum=15,
+                                        search=lambda q, start=0: pages[start:start+10],
+                                        read=lambda item, *_: item)
+        self.assertEqual(results, pages[:15])
 
     def test_web_search_extends_to_ten_when_original_text_is_scarce(self):
         pages = [dict(id=str(i), kind="web", level="搜索摘要", text="snippet") for i in range(10)]

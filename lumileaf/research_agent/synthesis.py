@@ -15,7 +15,7 @@ MECHANISM_GUIDE = (
     '如 {"from":1,"to":2,"kind":"adapt","handoff":"如何交接","condition":"适用前提",'
     '"fallback":"失败退路","test":"最小验证"}。from/to 是机制的 ref。'
     'kind 用 compose 直接组合、adapt 需改造、alternative 互斥备选或 verify 待验证。'
-    '每题至多四项，只写新增或变化的机制。refs 保留仍采用的编号，links 给出当前组合，勿为填表追加调查。'
+    '只写新增或变化的机制。refs 保留仍采用的编号，links 给出当前组合，勿为填表追加调查。'
 )
 
 
@@ -39,7 +39,7 @@ def update_mechanisms(question, row, evidence, originals):
     selected = []
     # The coordinator only needs to describe the new side of a comparison.
     # Withdrawals already removed the prior snapshot before applying this update.
-    for item in items[:8] + previous:
+    for item in items + previous:
         if not isinstance(item, dict):
             continue
         ref = evidence_number(item.get("ref"))
@@ -61,8 +61,6 @@ def update_mechanisms(question, row, evidence, originals):
                         detail["basis_ref"] = basis
             selected.append(dict(ref=ref, **detail))
             steps.setdefault(ref, []).append(detail)
-        if len(selected) == 4:
-            break
     if steps:
         question["mechanisms"] = selected
 
@@ -70,7 +68,7 @@ def update_mechanisms(question, row, evidence, originals):
     if not isinstance(links, list) or question["status"] == "冲突":
         return
     seen = set()
-    for edge in links[:6]:
+    for edge in links:
         if not isinstance(edge, dict):
             continue
         a, b = (evidence_number(edge.get(key)) for key in ("from", "to"))
@@ -191,10 +189,28 @@ def narrative_task(state):
                  or len(state.get("requirements", [])) > 1))
 
 
+def narrative_end(state):
+    if not narrative_task(state):
+        return ""
+    kind = state.get("delivery", {}).get("kind")
+    if kind == "decision":
+        return ("\n原文区结束。以用户给出的选择情境为主线。先给推荐及必要前提，"
+                "逐项说明两种或多种做法各自依据什么作判断，证据紧跟该判断。"
+                "明确当前观测能排除什么、仍不能验证什么、补充哪种观测会改变选择。"
+                "保留关键反例。除非用户要求，不另编故事或铺开完整实验计划。")
+    if kind == "implementation":
+        return ("\n原文区结束。用用户场景的一份具体输入贯穿最小可行方案，"
+                "展示关键状态如何改变、上一步结果如何被下一步使用，含一次失败处理和可操作的验收判据。"
+                "自拟数据必须标明，明确区分论文依据与设计建议。用户另有要求时优先满足。"
+                "默认用简短示例或一张前后对照表承载状态，避免整段重复列举或另写系统综述。")
+    return NARRATIVE_END
+
+
 NARRATIVE_END = (
     "\n原文区结束。以下是成文要求。\n"
     "请把解决问题的那次具体推演直接写成文章主干。除非用户另有格式或范围要求，"
     "第一段先用日常语言讲清遇到了什么困难、准备怎样解决，不用模块名串联概括。"
+    "用户指定了场景时，示例数据、操作和失败过程均须来自该场景。不得换用其他行业的类比代替。"
     "请实际展开同一件事，不能用一个段落介绍完例子后另写一套通用流程。"
     "正文在前后不同段落中持续使用同一个具体对象，让人能逐步跟着做。"
     "先给出一份能看懂的原始输入和观察，再展示两个合理的处理办法。"

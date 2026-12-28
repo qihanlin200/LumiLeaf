@@ -35,7 +35,7 @@ LABELS = {
     "literature_compare": ("Paper Comparison", "按统一维度比较多篇论文"),
     "library_qa": ("Library Q&A", "基于知识库回答问题并标注出处"),
     "research_card": ("Research Progress", "跟踪研究任务与工具调用"),
-    "answer_layout": ("Answer Layout", "阅读定稿，逐节设计图表和导航，在执行追踪中说明工具选择"),
+    "answer_layout": ("Answer Layout", "写作前规划章节和配图，定稿后核对图表、正文和引用并说明工具选择"),
     "mindmap": ("Mind Map", "将研究结论整理为思维导图"),
     "mcp.lumileaf": ("LumiLeaf MCP Server", "授权外部应用读取论文、调用阅读与研究"),
     "mcp.git": ("GitHub", "检索公开仓库、源码和提交记录"),

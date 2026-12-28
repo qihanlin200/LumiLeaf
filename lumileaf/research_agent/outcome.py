@@ -1,5 +1,6 @@
 """Offline report sections. A report never grants publication or exposes raw drafts."""
 from .evidence_context import level
+from .report_format import report_title
 from .revisions import open_issues
 
 
@@ -10,7 +11,7 @@ def outcome_sections(run):
     summary = state.get("withheld") or state.get("stop_reason", "")
     if not published and status in ("失败", "达到调用上限", "未发布"):
         summary = summary or run.get("answer", "")[:300]
-    sections = [dict(title="研究报告", text=run["question"] + ("\n" + summary if summary else ""),
+    sections = [dict(title="研究报告", text=report_title(run) + ("\n" + summary if summary else ""),
                      question="", area="header", summary=summary)]
 
     def add(title, text, question="", *, area="evidence"):
@@ -28,6 +29,8 @@ def outcome_sections(run):
     if published:
         revised = state["publication"].get("verdict") == "REVISED"
         title = "修订稿 · 未复审" if revised else "已核实结论" if status == "已完成" else "已核实部分"
+        if revised and (state.get("revision_history") or [{}])[-1].get("blocks") == []:
+            title = "仅余轻微问题 · 保留原文"
         add(title, run["answer"], area="answer")
     elif legacy:
         add("历史回答 · 未记录独立审查", run["answer"], area="answer")

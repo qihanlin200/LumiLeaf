@@ -152,12 +152,49 @@ class FinalReviewTests(TestCase):
         self.assertIn(intro, actual)
         self.assertNotIn("filler", actual)
 
-    def test_known_overflow_stops_before_dispatch(self):
+    def test_known_overflow_batches_all_originals_on_one_snapshot(self):
         self.config.update(max_input_tokens=5800)
-        self.assertEqual(self.review()["route"], "end")
-        self.assertEqual(len(self.calls), 0)
-        self.assertEqual(self.audit["visible"], [])
+        self.assertEqual(self.review()["route"], "deliver")
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[0][1]["batch"], self.calls[1][1]["prechecked"])
+        self.assertEqual(self.calls[0][1]["blocks"], self.calls[1][1]["blocks"])
+        self.assertCountEqual(self.audit["visible"], [1, 2])
+        self.assertEqual(self.audit["skipped"], [])
+        self.assertEqual(len(self.state["final_reviews"]), 1)
+
+    def test_provider_window_repartitions_only_before_any_review_output(self):
+        def reject_large(system, text):
+            if not self.calls:
+                self.calls.append((system, json.loads(text)))
+                exc = ModelContextLimitError("overflow")
+                exc.context_window = 6600
+                raise exc
+            return self.assess(system, text)
+
+        self.assertEqual(self.review(reject_large)["route"], "deliver")
+        self.assertEqual(len(self.audit["batches"]), 2)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.config, {})
+
+    def test_incomplete_batch_cannot_publish(self):
+        self.config.update(max_input_tokens=5800)
+        self.assertEqual(self.review(lambda *_: '{"verdict":"PASS","checked":[]}')["route"], "end")
         self.assertEqual(self.audit["skipped"], [1, 2])
+        self.assertNotIn("approval", self.state)
+
+    def test_batch_objection_survives_final_pass(self):
+        self.config.update(max_input_tokens=5800)
+
+        def reject(system, text):
+            response = self.assess(system, text)
+            if "batch" in json.loads(text):
+                return json.dumps(dict(verdict="REWORK", issues=[dict(block=1, goal=1, reason="参数缺少原文支持")]))
+            return response
+
+        self.assertEqual(self.review(reject)["route"], "summarize")
+        self.assertEqual([b["verdict"] for b in self.audit["batches"]], ["REWORK", "PASS"])
+        self.assertEqual(self.audit["verdict"], "REWORK")
+        self.assertNotIn("approval", self.state)
 
     def test_rejection_covers_all_originals_in_one_call(self):
         def rework(system, text):

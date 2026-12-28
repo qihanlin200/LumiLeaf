@@ -136,6 +136,15 @@ class ArticleTests(TestCase):
         self.assertEqual(self.review(bad, self.pass_row)["route"], "end")
         self.assertNotIn("approval", self.state)
 
+    def test_narrative_respects_requested_task_and_format(self):
+        from lumileaf.research_agent.synthesis import narrative_end
+        state = dict(purpose="apply", requirements=[{}, {}], delivery=dict(kind="decision"))
+        self.assertIn("必要前提", narrative_end(state))
+        state["delivery"]["kind"] = "implementation"
+        self.assertIn("用户场景", narrative_end(state))
+        state["delivery"]["format_constraint"] = "只要表格"
+        self.assertFalse(narrative_end(state))
+
     def test_explicit_format_constraint_must_come_from_user(self):
         from lumileaf.research_agent.delivery import delivery_for
         from lumileaf.research_agent.synthesis import narrative_task
@@ -146,6 +155,23 @@ class ArticleTests(TestCase):
         self.state["delivery"] = delivery_for(dict(question="如何调度？只要表格"), plan)
         self.assertFalse(narrative_task(self.state))
         self.assertFalse(needs_article_review(self.state, dict(enumerate(self.blocks, 1))))
+
+    def test_visual_instructions_are_optional_and_never_displace_evidence(self):
+        from copy import deepcopy
+        def write(state, config):
+            writer = Mock(return_value="先处理乙【E2】")
+            summarize_node({}, run=self.run, state=state, evidence=self.source, call=writer,
+                           emit=Mock(), publish=Mock(), model_config=config)
+            return writer.call_args.args[1], state["writing_view"]
+        plain, view = write(deepcopy(self.state), {})
+        self.state["visual_outline"] = [dict(heading="阶段", refs=[1], focus="梳理时间", visual="timeline")]
+        guided, actual = write(deepcopy(self.state), {})
+        self.assertIn("两列年表", guided)
+        self.assertNotIn("_suffix", actual)
+        self.assertEqual(actual["evidence_bytes"], view["evidence_bytes"])
+        limited, skipped = write(deepcopy(self.state), dict(max_input_tokens=33 + view["input_bytes"] // 3))
+        self.assertNotIn("outline_applied", skipped)
+        self.assertEqual(limited, plain)
 
     def test_author_reminder_is_counted_against_model_capacity(self):
         from lumileaf.research_agent.context_capacity import request_with_evidence

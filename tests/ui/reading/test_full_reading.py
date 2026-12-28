@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+from PySide6.QtCore import QUrl
 from PySide6.QtGui import QTextTable, QTextLength
 
 from tests.ui.base import WindowTestCase
@@ -7,6 +8,22 @@ from lumileaf.ui.reading_report import ReadingReportBrowser
 
 
 class FullReadingUITests(WindowTestCase):
+    def test_secondary_questions_can_be_expanded_without_changing_the_report(self):
+        self.window.analysis_mode.setCurrentIndex(0)
+        text = "关键疑点仍需核实。\n\n## 其他疑点\n\n补充问题与实验条件。"
+        record = dict(text=text, complete=True)
+        self.window.paper.setdefault("analyses", {})["quick"] = record
+        self.window.refresh_analysis()
+        browser = self.window.summary
+        self.assertIn("关键疑点", browser.toPlainText())
+        self.assertNotIn("补充问题", browser.toPlainText())
+        self.assertIn("lumileaf-analysis:questions", browser.toHtml())
+        browser.anchorClicked.emit(QUrl("lumileaf-analysis:questions"))
+        self.assertIn("补充问题", browser.toPlainText())
+        browser.anchorClicked.emit(QUrl("lumileaf-analysis:questions"))
+        self.assertNotIn("补充问题", browser.toPlainText())
+        self.assertEqual(record["text"], text)
+
     def test_full_report_is_saved_separately_and_restored_after_switching(self):
         self.window.analysis_mode.setCurrentIndex(1)
         calls = []

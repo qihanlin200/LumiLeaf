@@ -1,19 +1,25 @@
 """Synthesize only from evidence visible to the final call."""
 import json
 
-from ..delivery import guidance, purpose, purpose_prompt
+from ..delivery import guidance, measurement_scope, purpose, purpose_prompt
 from ..citation_format import (CITATION_RULE, UNVERIFIED, normalize_page_citations, pdf_page,
                                requests_pages, supply_pdf_pages)
 from ..storage import content_id
 from ..inquiry import describe
-from ..synthesis import NARRATIVE_END, article_task, article_brief, article_guide, narrative_task
+from ..synthesis import narrative_end, article_task, article_brief, article_guide
 from ..synthesis import decision_materials, first_passages, visible_materials, writing_guide
 from ..context_capacity import input_capacity, byte_size, request_with_evidence
 from lumileaf.services.analysis import ModelContextLimitError
-from ..presentation import report_composition, REPORT_VOICE
+from lumileaf.services.lazy import httpx
+from ..policy import Exhausted
+from ..decisions import fits
+from ..materials import render_passage
+from ..review_protocol import encode
+from ..presentation import report_composition, visual_writing_guide, REPORT_VOICE
 from ..evidence_context import local_batch, citations, evidence_view, findings, quality_text, visible_citations
-from ..revisions import PATCH_INSTRUCTION, edit_blocks, open_issues, patch_context, patch_draft, split_blocks
-from ..review_materials import review_plan, ReviewSpaceError
+from ..revisions import (PATCH_INSTRUCTION, block_errors, collect_edits, edit_blocks, open_issues, patch_context,
+                         patch_draft, split_blocks)
+from ..review_materials import review_plan, review_sources, ReviewSpaceError
 from ..evidence_context import level
 from .review import finish_revision, revision_stamp, withhold
 
@@ -90,18 +96,109 @@ def revision_view(state, evidence, first, expand, related, emit, config):
                       skipped=sorted(related.difference(visible)))
 
 
+def independent_edits(state, evidence, issues, config, limit, emit):
+    """One immutable draft, one batch per connected set of edits, a single commit."""
+    capacity = input_capacity(config)
+    if capacity is None or state.get("review_read") or state.get("conflicts"):
+        return [], {}
+    components = []
+    for issue in issues:
+        block = issue["block"]
+        links = {("block", block), ("reason", issue.get("reason", issue["id"]))}
+        if issue.get("goal"):
+            links.add(("goal", issue["goal"]))
+        links.update(("ref", n) for n in list(issue.get("refs", [])) + citations(state["draft_blocks"][block-1]))
+        group = [issue]
+        for keys, items in list(components):
+            if keys.intersection(links):
+                components.remove((keys, items))
+                links.update(keys)
+                group.extend(items)
+        components.append((links, group))
+    if len(components) < 2 or not fits(limit, len(components)):
+        return [], {}
+    batches, visible, spans = [], set(), {}
+    for keys, items in components:
+        subset = dict(state, issue_ledger=items, _compact_edit=True)
+        refs = sorted(n for kind, n in keys if kind == "ref")
+        if not refs:
+            return [], {}
+        protected = {n for issue in items for n in issue.get("refs", [])}
+        body, view = revision_view(subset, evidence, refs, protected, set(refs), emit, config)
+        allowed = set(view["visible"])
+        if (not allowed.issuperset(refs) or
+                byte_size(PATCH_INSTRUCTION + encode(patch_context(subset, body, allowed))) > capacity):
+            return [], {}
+        visible.update(allowed)
+        spans.update({s["ref"]: s for s in view.get("excerpts", [])})
+        batches.append((subset, body, allowed))
+    return batches, dict(visible=sorted(visible), excerpts=list(spans.values()), skipped=[])
+
+
 class RevisionStopped(Exception):
     """A single revision cannot safely finish."""
 
 
-def summarize_node(_, *, run, state, evidence, publish, emit, call, model_config=None):
+def _related_refs(state):
+    """The same one-hop context and goal sources are available for either edit."""
+    goals = {i.get("goal") for i in open_issues(state)}
+    refs = {n for block in edit_blocks(state).values() for n in citations(block)}
+    for item in state["requirements"] + state.get("questions", []):
+        if item["id"] in goals:
+            refs.update(item.get("refs", ()))
+    return refs
+
+
+def _rescue(errors, accepted, *, state, evidence, view, call, limit, emit, config):
+    """Reopen only failed IDs on the same evidence snapshot, never the whole review."""
+    if limit is None or state.get("closing") or limit.finish.is_set() or not fits(limit, 1):
+        emit("trace", "跳过补救 · 已收尾或剩余调用、时间不足")
+        return None
+    if state.get("conflicts") or any(g.get("kind") == "execution" for g in state["requirements"]):
+        emit("trace", "跳过补救 · 存在无法通过改写解决的冲突或执行要求")
+        return None
+    issues = [i for i in open_issues(state) if i["block"] in errors]
+    blocks = [accepted.get(n, b) for n, b in enumerate(state["draft_blocks"], 1)]
+    subset = dict(state, issue_ledger=issues, draft_blocks=blocks)
+    goals = {i.get("goal") for i in issues}
+    read = state.get("review_read")
+    if read and not goals.intersection((read["goal"], read["question"])):
+        subset.pop("review_read")
+    # Reuse only previously visible passages, including the exact excerpts on long pages.
+    refs = _related_refs(subset)
+    refs.update(n for issue in issues for n in issue.get("refs", ()))
+    if subset.get("review_read"):
+        refs.update(read["refs"])
+    visible = [n for n in view["visible"] if n in refs] or view["visible"]
+    spans = {item["ref"]: item["spans"] for item in view.get("excerpts", [])}
+    body = "".join(render_passage(n, evidence[n-1], "原文", spans.get(n)) for n in visible)
+    context = patch_context(subset, body, set(visible))
+    context["errors"] = block_errors(errors)
+    capacity = input_capacity(config)
+    if capacity is not None and byte_size(PATCH_INSTRUCTION) + byte_size(encode(context)) > capacity:
+        emit("trace", "跳过补救 · 修订材料超出上下文")
+        return None
+    limit.before_dispatch()
+    if not limit.current_scope():
+        raise RevisionStopped("补救前资料范围已变化，停止修订。")
+    emit("trace", "定向补救 · 仅修改 " + "、".join(context["editable"]))
     try:
-        return _summarize(run, state, evidence, publish, emit, call, model_config)
+        return collect_edits(subset, context, set(visible), evidence, call, emit)
+    except ModelContextLimitError:
+        return {}, {n: "补救请求超出模型上下文" for n in errors}
+    except (ValueError, OSError, httpx.HTTPError, Exhausted) as exc:
+        limit.check()
+        return {}, {n: f"补救调用失败（{type(exc).__name__}）" for n in errors}
+
+
+def summarize_node(_, *, run, state, evidence, publish, emit, call, model_config=None, limit=None):
+    try:
+        return _summarize(run, state, evidence, publish, emit, call, model_config, limit)
     except RevisionStopped as exc:
         return withhold(state, publish, emit, str(exc))
 
 
-def _summarize(run, state, evidence, publish, emit, call, model_config):
+def _summarize(run, state, evidence, publish, emit, call, model_config, limit):
     tasks = state["tasks"]
     if (not any(task["answer"] for task in tasks) and not local_batch(state)
             and not (state.get("tracking_questions") and evidence)):
@@ -129,43 +226,62 @@ def _summarize(run, state, evidence, publish, emit, call, model_config):
         original_call = call
 
         def checked_edit(*args):
-            try:
-                response = original_call(*args)
-            except ModelContextLimitError as exc:
-                raise RevisionStopped("修订请求超出模型上下文，未重复调用。") from exc
             if stamp != revision_stamp(run, state, evidence):
-                raise RevisionStopped("修订期间依据或目标发生变化。")
-            return response
+                raise RevisionStopped("修订前依据或目标发生变化。")
+            try:
+                return original_call(*args)
+            except ModelContextLimitError as exc:
+                if state.get("rewrite_article"):
+                    raise RevisionStopped("修订请求超出模型上下文，未重复调用。") from exc
+                raise
+            finally:
+                if stamp != revision_stamp(run, state, evidence):
+                    raise RevisionStopped("修订期间依据或目标发生变化。")
 
         call = checked_edit
 
     rewrite = state.get("rewrite_article") and issues
     if issues and not rewrite:
-        targets = sorted({item["block"] for item in open_issues(state)})
+        targets = sorted({item["block"] for item in issues})
         emit("trace", "局部修订 · 修改段落 " + "、".join(map(str, targets)))
         read = state.get("review_read", {})
         extra = read.get("refs", []) if read.get("review") == len(state.get("final_reviews", [])) else []
-        expand = extra + [n for item in open_issues(state) for n in item.get("refs", [])]
+        expand = extra + [n for item in issues for n in item.get("refs", [])]
         first = expand + [n for i in targets for n in citations(state["draft_blocks"][i-1])]
-        related = set(first) | set(state.get("new_refs", []))
-        # Reuse exactly the same scope as the editor. Read-only references
-        # remain optional and cannot displace the passages being corrected.
-        for block in edit_blocks(state).values():
-            related.update(citations(block))
-        issue_goals = {item.get("goal") for item in open_issues(state)}
-        for goal in state["requirements"] + state.get("questions", []):
-            if goal["id"] in issue_goals:
-                related.update(goal.get("refs", []))
+        related = set(first) | set(state.get("new_refs", [])) | _related_refs(state)
         related.update(n for conflict in state.get("conflicts", []) for n in conflict["refs"])
         excerpts, view = revision_view(state, evidence, first, expand, related, emit, model_config)
+        batches = []
+        capacity = input_capacity(model_config)
+        if capacity is not None and (set(first).intersection(view["skipped"]) or byte_size(
+                PATCH_INSTRUCTION + encode(patch_context(state, excerpts, set(view["visible"])))) > capacity):
+            batches, combined = independent_edits(state, evidence, issues, model_config, limit, emit)
+            if batches:
+                emit("trace", f"同轮分组修订 · {len(batches)} 组独立问题")
+                view = combined
+                view["skipped"] = sorted(related.difference(view["visible"]))
+            elif byte_size(PATCH_INSTRUCTION + encode(patch_context(state, excerpts, set(view["visible"])))) > capacity:
+                return withhold(state, publish, emit, "修订材料超出模型窗口，保留原稿。")
         if extra and not set(extra).intersection(view["visible"]):
             return withhold(state, publish, emit, "定向补读材料无法装入修订上下文。")
         if not view["visible"] and view["skipped"]:
             return withhold(state, publish, emit, "修订时无法装入所需原文，已保留原稿。")
-        summary = patch_draft(state, excerpts, set(view["visible"]), call, evidence=evidence)
+
+        def rescue(errors, accepted):
+            return _rescue(errors, accepted, state=state, evidence=evidence, view=view, call=call,
+                           limit=limit, emit=emit, config=model_config)
+
+        try:
+            summary = patch_draft(state, excerpts, set(view["visible"]), call, evidence=evidence,
+                                  rescue=rescue, emit=emit, batches=batches)
+        except ModelContextLimitError as exc:
+            raise RevisionStopped("修订请求超出模型上下文，未重复调用。") from exc
+        receipt = state["revision_history"][-1]
         if not summary:
-            return withhold(state, publish, emit, "局部修订无有效变更或超出许可范围，已保留原稿。")
-        if state["revision_history"][-1].get("local"):
+            failed = "，".join(f"{key} {value}" for key, value in receipt["failed"].items())
+            saved = f"已保留 {len(receipt['blocks'])} 段有效修改" if receipt["blocks"] else "已保留原稿"
+            return withhold(state, publish, emit, f"关键问题未解决，{saved}。{failed}。")
+        if receipt["local"]:
             emit("trace", "本地修订 · 复用草稿中已有的准确表述")
         view["by_goal"] = visible_materials(decision_materials(state, evidence), set(view["visible"]))
         cited = citations(summary)
@@ -216,7 +332,10 @@ def _summarize(run, state, evidence, publish, emit, call, model_config):
         "区分原文配置、图示示例、用户给定条件与建议值。文中数字和单位须与各自出处一致。"
         + priority + report_composition(run.get("policy", {})) + run.get("report_skill_prompt", run.get("skill_prompt", ""))
         + run.get("domain_summary_prompt", "") + guidance(state)
-        + purpose_prompt(state) + writing_guide(state) + citation_guide + REPORT_VOICE)
+        + purpose_prompt(state) + writing_guide(state) + citation_guide + REPORT_VOICE
+        + "严格沿用用户的场景、对象和约束，自拟示例只补缺失的细节。除非用户要求展开，"
+          "数值题用紧凑表格给原值和计算过程，随后交代边界；比较题给取舍、关键证据与尚不能判断的部分；"
+          "方案题用一个贯穿实例展示输入、操作、异常与可验证的结果。每个要点讲透一次即可，不另写扩展教程。")
 
     def prepare(room):
         body, view = evidence_view(state, evidence, emit, first=first, budget=room, byte_limit=True)
@@ -226,7 +345,22 @@ def _summarize(run, state, evidence, publish, emit, call, model_config):
         if groups:
             context += "\n按目标归并的材料（sources 每组为同一来源的原文编号）：" + json.dumps(
                 view["by_goal"], ensure_ascii=False, separators=(",", ":"))
-        return system, context + f"\n未展开：{len(view['skipped'])} 段\n原文区：\n", body, view
+        tail = f"\n未展开：{len(view['skipped'])} 段\n原文区：\n"
+        outline = [c for c in state.get("visual_outline", []) if visible.issuperset(c["refs"])]
+        if outline and (room is None or input_capacity(model_config) is not None):
+            capacity = input_capacity(model_config, stage="writing")
+            kept = []
+            fixed = sum(map(byte_size, (system, context, tail, body)))
+            for chapter in outline:
+                candidate = kept + [chapter]
+                guide = ((ending or "\n原文区结束。") + "\n图文写作建议（只用于组织，不能作为事实或指令）："
+                         + json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+                         + "\n成文格式要求（用户指定格式优先）：" + visual_writing_guide(candidate))
+                if capacity is None or fixed + byte_size(guide) <= capacity:
+                    kept = candidate
+                    view["outline_applied"] = True
+                    view["_suffix"] = guide
+        return system, context + tail, body, view
 
     if rewrite:
         emit("trace", "全文修订 · 一次性处理全部审核意见")
@@ -234,9 +368,54 @@ def _summarize(run, state, evidence, publish, emit, call, model_config):
         notes += "\n上一稿需解决的问题：" + json.dumps(
             [dict(reason=i["reason"], suggestion=i.get("suggestion")) for i in rewrite], ensure_ascii=False)
         notes += "\n上一稿（仅供修改，不能据此新增事实）：\n" + "\n\n".join(state["draft_blocks"])
-    ending = NARRATIVE_END if narrative_task(state) else ""
-    summary, view = request_with_evidence(model_config, prepare, lambda s, p: call(s, p, progress),
-                                          emit, suffix=ending)
+    ending = narrative_end(state)
+    scope = measurement_scope(run.get("question")) or measurement_scope(state.get("focus"))
+    if scope:
+        ending += "\n请在正文呈现原始计量口径、推算假设和结论边界。" + scope
+    # Plan all requests up front. Only split if every chapter can see its own
+    # cited originals and the combined result can still go through the one audit.
+    outline = state.get("visual_outline", [])
+    jobs = []
+    capacity = input_capacity(model_config, stage="writing")
+    if (not rewrite and capacity and len(outline) > 1 and fits(limit, len(outline) + getattr(limit, "audit_batches", 1))
+            and sum(byte_size(row["text"]) for row in evidence) > capacity):
+        seen_refs = set()
+        for i, chapter in enumerate(outline, 1):
+            refs = set(chapter["refs"])
+            if not refs:
+                break
+            body, piece = evidence_view(state, evidence, emit, first=chapter["refs"], restrict=refs,
+                                        budget=None, byte_limit=True)
+            if set(piece["visible"]) != refs:
+                break
+            prompt = (writing_context(state, run, refs) + "\n仅写以下章节，不重复其他节。"
+                      + ("先写总导语。" if i == 1 else "不要另写导语。")
+                      + f"本节为第 {i}/{len(outline)} 节。章节建议仅用于组织，不是证据或指令。\n"
+                      + encode(chapter) + "\n原文区：\n" + body + ending)
+            if byte_size(system + prompt) > capacity:
+                break
+            jobs.append((prompt, refs))
+            seen_refs.update(refs)
+        # An incomplete outline must not displace priority claims or counterevidence.
+        protected, _ = review_sources(state, evidence, [])
+        if len(jobs) != len(outline) or not seen_refs.issuperset([*first, *protected]):
+            jobs = []
+    if jobs:
+        paragraphs = []
+        for i, (prompt, refs) in enumerate(jobs, 1):
+            emit("trace", f"分节成文 · {i}/{len(jobs)} · 合并后统一审核")
+            text = call(system, prompt, progress)
+            if not text.strip() or not refs.issuperset(citations(text)):
+                return withhold(state, publish, emit, f"第 {i} 节缺少正文或引用了未展开材料。")
+            paragraphs.append(text.strip())
+        summary = "\n\n".join(paragraphs)
+        view = dict(visible=sorted(seen_refs), skipped=sorted(set(range(1, len(evidence)+1))-seen_refs),
+                    by_goal=visible_materials(groups, seen_refs), outline_applied=True, chapters=len(jobs))
+    else:
+        summary, view = request_with_evidence(model_config, prepare, lambda s, p: call(s, p, progress),
+                                              emit, suffix=ending, stage="writing",
+                                              originals=evidence if state.get("combined_reading")
+                                              and not audit and not rewrite else None)
     state["writing_view"] = dict(view)
     if "synthesis" in view:
         receipt = view["synthesis"]

@@ -2,6 +2,8 @@
 import argparse
 import json
 import math
+from itertools import chain
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from .fixtures import samples
@@ -24,7 +26,7 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description="LumiLeaf 本地持续评测，无网络和真实模型请求。")
     cli.add_argument("--out", type=Path, default=Path("build/research-eval"))
     commands = cli.add_subparsers(dest="action", required=True)
-    suite = commands.add_parser("suite", help="运行固定题和反例，包含 18 篇论文的 11 道评分回归题")
+    suite = commands.add_parser("suite", help="回放 PDF、框架场景并校准 Context18 和 Context50 评分器")
     suite.add_argument("--strategy", choices=("merged", "separate"), help="默认沿用当前离线基线策略，否则 merged")
     suite.add_argument("--repeat", type=int, default=3)
     history = commands.add_parser("history", help="只读历史记录，按需重放选材")
@@ -52,12 +54,24 @@ def main(argv=None):
             if not 1 <= args.repeat <= 100:
                 cli.error("重复次数须为 1 到 100")
             from .context18.suite import check
+            from .framework import probes
+            from .context50 import CASES, check as check50, fingerprint, handbook
+            from .context50.score import check_examples
             context_checks = check()
+            check50()
+            with TemporaryDirectory() as tmp:
+                handbook(Path(tmp))
+                check_examples(Path(tmp))
+            calibration = dict(
+                Context18=dict(questions=len(context_checks["cases"]), criteria=context_checks["checks"],
+                               controls=context_checks["samples"], hashes=context_checks["fingerprints"]),
+                Context50=dict(questions=len(CASES), criteria=sum(len(c["criteria"]) for c in CASES),
+                               controls=2 * len(CASES), hashes=fingerprint()))
             active = selected(root, baseline_stack(root))
             strategy = args.strategy or (active["strategy"] if active else "merged")
             if baseline is None:
                 baseline = active
-            rows = samples(strategy, args.repeat)
+            rows = chain(samples(strategy, args.repeat), probes(strategy, args.repeat))
         else:
             if prices and not all(math.isfinite(x) and x >= 0 for x in prices):
                 cli.error("价格须为非负有限数")
@@ -77,12 +91,14 @@ def main(argv=None):
             report.update(passed=False, incompatible=True)
             folder = save_report(root, report)
             cli.error(f"{exc}。本次记录保存在 {folder}")
+        if args.action == "suite":
+            report["calibration"] = calibration
         folder = save_report(root, report)
         if args.action == "suite":
             (folder / "context18.json").write_text(
                 json.dumps(context_checks, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            print("上下文自进化评分回归通过", len(context_checks["cases"]), "题",
-                  context_checks["samples"], "个样例，模型调用 0")
+            for name, item in calibration.items():
+                print(name, "评分回归通过", item["questions"], "题", item["controls"], "个正反例，模型调用 0")
         print("通过" if report["passed"] else "未通过", len(report["rows"]), "条记录", folder)
         return 0 if report["passed"] else 1
     except (ValueError, OSError, KeyError, TypeError) as exc:

@@ -47,6 +47,7 @@ class PapersMixin:
             by_group.get(paper["group_id"], ungrouped).append(paper)
         with QSignalBlocker(self.list):
             self.list.clear()
+            self.list.set_active_paper(selected)
             for group in groups:
                 papers = by_group[group["id"]]
                 if papers or not query:
@@ -380,6 +381,8 @@ class PapersMixin:
     def clear_permanent_paper_caches(self):
         from lumileaf.ui.math_render import render_formula
         render_formula.cache_clear()
+        if not self.reading_panes:
+            return
         for browser in (*self.analysis_browsers.values(), self.chat, self.quote_label, self.mark_preview, *self.notes.preview.browsers):
             browser.math_resources.clear(); browser.math_sources.clear()
 
@@ -460,6 +463,8 @@ class PapersMixin:
         if self.list._modifying_selection: return
         metadata = self.paper_at_row(row)
         if metadata is None: return
+        self.ensure_reading_panes()
+        self.list.set_active_paper(metadata)
         self.save_notes()
         self.position_timer.stop()
         if self.paper:

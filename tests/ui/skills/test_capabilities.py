@@ -459,6 +459,7 @@ class SkillPanelTests(WindowTestCase):
         self.assertEqual(item.deps, "local.pdf")
         self.assertTrue(p.options(item)["enabled"])
         self.assertEqual(item.workflow["max_tasks"], 4)
+        self.assertNotIn("max_supplements", item.workflow)
         self.assertEqual(p.catalog.currentRow(), 0)
         self.assertIn("展开指令", [b.text() for b in p.panel.findChildren(QPushButton) if b.isVisible()])
         editor = ProfileEditor(p, "method", p.items, item)

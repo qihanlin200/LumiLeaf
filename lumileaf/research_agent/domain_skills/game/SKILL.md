@@ -5,9 +5,6 @@ metadata:
   lumileaf-editor: stages
   lumileaf-id: game
   lumileaf-when: 课题主要研究如何玩游戏、游戏机制或具体对局策略；游戏开发与算法研究优先计算机方向
-  lumileaf-min_tasks: '1'
-  lumileaf-max_tasks: '2'
-  lumileaf-max_supplements: '0'
   lumileaf-default_external_source: web
 ---
 

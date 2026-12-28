@@ -25,7 +25,7 @@ def save_baseline(state, audit, context, basis, result):
     rows = audit.get("coverage")
     findings = result.get("issues")
     if (not affected or not affected <= {g["id"] for g in goals}
-            or not isinstance(findings, list) or not 0 < len(findings) <= 32
+            or not isinstance(findings, list) or not findings
             or not isinstance(rows, list) or len(rows) != len(goals)
             or any(i["status"] != "待修订" for i in issues)):
         return

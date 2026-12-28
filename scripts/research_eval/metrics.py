@@ -27,6 +27,20 @@ def _trace_time(run):
     return None
 
 
+def provider_wall_ms(requests, calls):
+    """Union of request intervals, not a sum across parallel workers."""
+    if not requests or len(requests) != calls or any(
+            type(r.get(k)) is not int or r[k] < 0 for r in requests for k in ("start_ms", "elapsed_ms")):
+        return None
+    end = busy = 0
+    for r in sorted(requests, key=lambda x: x["start_ms"]):
+        start = r["start_ms"]
+        stop = start + r["elapsed_ms"]
+        busy += max(0, stop - max(start, end))
+        end = max(end, stop)
+    return busy
+
+
 def performance(run, prices=None):
     state = run.get("workflow", {})
     timing = state.get("timing", {})
@@ -51,6 +65,8 @@ def performance(run, prices=None):
     cache = timing.get("page_cache", {})
     elapsed = timing.get("elapsed_ms")
     return dict(calls=calls, elapsed_ms=elapsed, trace_span_ms=_trace_time(run),
+                provider_wall_ms=provider_wall_ms(requests, calls),
+                cached_input_tokens=total("cached_input_tokens"), reasoning_tokens=total("reasoning_tokens"),
                 stages_ms=timing.get("stages", {}), provider_ms=sum(
                     r["elapsed_ms"] for r in requests) if requests else None,
                 first_chunk_ms=min((r["start_ms"] + r["first_ms"] for r in requests
@@ -158,14 +174,14 @@ def summarize(rows):
                     p90=data[ceil(.9*len(data))-1] if len(data) >= 10 else None,
                     worst=data[-1] if data else None)
 
-    attempts = [r for r in rows if r["mode"] != "selection"]
+    attempts = [r for r in rows if r["mode"] not in ("selection", "framework")]
     statuses = Counter(r["status"] for r in attempts)
     return dict(samples=len(rows), failed=sum(bool(r["issues"]) for r in rows),
                 formal_ms=dist("elapsed_ms", [r for r in attempts if r["status"] == "已完成"]),
                 statuses=dict(statuses), completion_rate=ratio(statuses["已完成"], len(attempts)),
                 distributions={k: dist(k) for k in ("calls", "elapsed_ms", "trace_span_ms", "prompt_tokens",
                                                     "completion_tokens", "estimated_cost", "cache_rate",
-                                                    "goal_coverage", "content_coverage", "recall", "delivery_rate",
+                                                    "goal_coverage", "content_coverage", "recall", "delivery_rate", "citation_recall",
                                                     "fact_match", "attribution", "condition_retention", "reader_score")})
 
 
@@ -192,7 +208,7 @@ def compare(baseline, current):
             raise ValueError("旧记录缺少资料或模型版本，不能做受控对比")
         if old.get("rating_schema") != new.get("rating_schema"):
             raise ValueError("人工评分维度不一致")
-        quality_keys = ("goal_coverage", "content_coverage", "recall", "delivery_rate",
+        quality_keys = ("goal_coverage", "content_coverage", "recall", "delivery_rate", "citation_recall",
                         "fact_match", "attribution", "condition_retention", "reader_score")
         for metric in (*quality_keys, "calls", "elapsed_ms", "estimated_cost", "prompt_tokens", "completion_tokens"):
             a, b = old.get(metric), new.get(metric)

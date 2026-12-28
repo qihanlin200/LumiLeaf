@@ -196,7 +196,8 @@ def _paragraphs(item, tokens, fits, minimum):
 
 def select_spans(item, tokens, fits, *, minimum=False):
     """Abstain if the page cannot be split without losing structural context."""
-    if item.get("kind") != "paper" or item.get("calculated"):
+    original = item.get("original_url") and item.get("level") == "原文"
+    if (item.get("kind") != "paper" and not original) or item.get("calculated"):
         return []
     if item.get("table"):
         return _grid(item, tokens, fits, minimum)

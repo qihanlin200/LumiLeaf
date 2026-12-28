@@ -15,6 +15,8 @@ OUTCOMES = {
 PURPOSE_GUIDE = (
     '按用户要解决的问题选择 purpose。借鉴资料设计、实现、改进或选型用 apply，论文是参考。'
     '仅当用户要评议论文本身的主张、证据或实验可靠性时用 paper_review。'
+    '给定使用条件要求选型时，即使还问依据、不确定性或证据缺口，也用 apply。'
+    '只需读取指定表格、换算并解释指标含义或适用边界时用 general。'
     '同时要求核查既有断言并设计检验该断言的对照时，以断言核查为主；仅为自己的方案选型仍用 apply。'
     '问作者如何实现、为什么这样设计、参数怎么选均不等于评审。其余如普通解释、综述用 general。'
 )
@@ -184,6 +186,15 @@ _REQUEST = re.compile(
 _EXCLUDE = re.compile(r"(?:不要|无需|不必|不用|避免|禁止).{0,4}(?:逐篇|每篇|逐一|综述|文献图谱)")
 
 
+def constrained_choice(run):
+    """A practical choice under constraints, excluding explicit study critiques."""
+    text = run["question"]
+    return bool(re.search(r"如果|假如|假设|只有|仅有|预算|受限|约束|条件下|场景下", text)
+                and re.search(r"(?:选|用)(?:择)?哪(?:种|个|一|套)|如何选型|推荐哪|该选谁", text)
+                and not (_AUDIT.search(text) or inventory_requested(run) or
+                         re.search(r"评审|评议|审稿|核查|核验|复现|验证|消融|因果|显著性|可靠性|是否成立|论证|作者|原文", text)))
+
+
 def inventory_requested(run):
     question = run["question"]
     if _EXCLUDE.search(question):
@@ -226,6 +237,16 @@ def delivery_for(run, plan, *, intent=None):
     if isinstance(constraint, str) and constraint.strip() and constraint.strip() in run["question"]:
         delivery["format_constraint"] = constraint.strip()
     return delivery
+
+
+def measurement_scope(question):
+    """Keep performance projections tied to the measured unit and workload."""
+    if not re.search(r"成本|耗时|时延|延迟|计费|开销|美元|费用|吞吐|秒|\b(?:latency|throughput|costs?)\b",
+                     question or "", re.I):
+        return ""
+    return ("区分测量阶段、工作量与计量单位。未给分母时明确说明，只按原口径有条件地外推，"
+            "不得自行补成每次请求或单次运行的价格。涉及系统性能边界时，明确说明阶段计时能否推断"
+            "线上单次请求的端到端延迟，不能从费用推断任务质量。")
 
 
 def guidance(state):

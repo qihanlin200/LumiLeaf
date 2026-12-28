@@ -114,6 +114,11 @@ def consent(request, root):
     return dialog.exec()
 
 
+def copy_mcp_config(store, identifier):
+    config = connection(store, identifier)
+    QApplication.clipboard().setText(json.dumps({"mcpServers": {"lumileaf": config}}, ensure_ascii=False, indent=2))
+
+
 class AccessDialog(QDialog):
     def __init__(self, root, parent):
         super().__init__(parent)
@@ -254,8 +259,7 @@ class AccessDialog(QDialog):
             self.notice.setText("已撤销。旧配置中的凭据已失效。")
 
     def copy_config(self):
-        config = connection(self.store, self.picker.currentData())
-        QApplication.clipboard().setText(json.dumps({"mcpServers": {"lumileaf": config}}, ensure_ascii=False, indent=2))
+        copy_mcp_config(self.store, self.picker.currentData())
         self.notice.setText("已复制本地 MCP 配置，粘贴到目标应用的 MCP 设置中即可。")
 
     def test(self):

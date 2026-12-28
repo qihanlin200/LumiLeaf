@@ -1,13 +1,14 @@
 import json
 
 from PySide6.QtCore import QSignalBlocker, QTimer
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QLabel, QMenu, QProgressBar, QButtonGroup
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QMenu, QProgressBar, QButtonGroup
 from PySide6.QtCore import Qt
 
 from lumileaf.services.identity import KEYRING_SERVICE
 from lumileaf.ui.reading_home import ReadingHome
 from lumileaf.ui.markdown import MarkdownBrowser
 from lumileaf.ui.paper_list import PaperList
+from lumileaf.ui.sidebar import SIDEBAR_WIDTH, sidebar_header
 from lumileaf.ui.view_modes import ViewModeButton
 from lumileaf.ui.window_parts.jobs import Job
 from lumileaf.ui.typography import resize_fixed_text_controls
@@ -29,22 +30,16 @@ class ReadingPageMixin(PaperTaskRuntimeMixin, PdfColumnMixin, WorkbenchColumnMix
     def build_reading_page(self, button, header):
         split = self.splitter
         library = QWidget(); library.setObjectName("LibraryPanel")
-        library.setMinimumWidth(220); library.setMaximumWidth(280)
+        library.setMaximumWidth(320)
         self.library_panel = library
-        ll = QVBoxLayout(library); ll.setContentsMargins(12, 18, 12, 12); ll.setSpacing(10)
-        search_row = QHBoxLayout(); search_row.setContentsMargins(0, 0, 0, 0); search_row.setSpacing(6)
-        self.paper_search = QLineEdit(); self.paper_search.setObjectName("PaperSearch")
-        self.paper_search.setPlaceholderText("搜索我的论文…")
-        self.paper_search.setClearButtonEnabled(True)
-        self.paper_search.setFixedHeight(38)
-        self.paper_search.setToolTip("输入标题或来源关键词，实时筛选论文")
-        self.paper_search.textChanged.connect(self.search_papers)
-        search_row.addWidget(self.paper_search, 1, Qt.AlignmentFlag.AlignVCenter)
-        self.library_add_button = button("＋", self.show_library_add_menu, "AddPaperGroup")
+        ll = QVBoxLayout(library)
+        self.library_add_button = button("＋ 添加论文", self.show_library_add_menu, "AddPaperGroup")
         self.library_add_button.setToolTip("导入论文或创建分组")
         self.library_add_button.setAccessibleName("导入论文或创建分组")
-        self.library_add_button.setFixedSize(38, 38)
-        search_row.addWidget(self.library_add_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.paper_search, self.paper_search_icon = sidebar_header(
+            ll, "我的论文", self.library_add_button, "搜索论文标题或来源", "PaperSearch")
+        self.paper_search.setToolTip("输入标题或来源关键词，实时筛选论文")
+        self.paper_search.textChanged.connect(self.search_papers)
         self.library_add_menu = QMenu(self)
         self.library_add_menu.setObjectName("LibraryAddMenu")
         for label, symbol, handler in (
@@ -55,7 +50,6 @@ class ReadingPageMixin(PaperTaskRuntimeMixin, PdfColumnMixin, WorkbenchColumnMix
             action = self.library_add_menu.addAction(label)
             action.setData(symbol)
             action.triggered.connect(handler)
-        ll.addLayout(search_row)
         self.list = PaperList()
         self.list.favoriteRequested.connect(self.favorite_paper_at_row)
         self.list.paperDropped.connect(self.drop_papers_into_group)
@@ -68,10 +62,10 @@ class ReadingPageMixin(PaperTaskRuntimeMixin, PdfColumnMixin, WorkbenchColumnMix
         self.list.customContextMenuRequested.connect(self.paper_context_menu); ll.addWidget(self.list, 1)
         split.addWidget(library)
 
-        reader = self.build_pdf_column(button, header)
-        workspace = self.build_workbench_column(button, header)
-        chat = self.build_followup_column(button, header)
-        self.reading_panes = (reader, workspace, chat)
+        self._reader_controls = button, header
+        self.reading_panes = ()
+        self.model_selector = None
+        self.pdf_window = None
         self.reading_home = ReadingHome(self.import_file, self.reload)
         self.recent_path = self.library.root / "recent-reading.json"
         try:
@@ -85,12 +79,8 @@ class ReadingPageMixin(PaperTaskRuntimeMixin, PdfColumnMixin, WorkbenchColumnMix
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         self.update_theme_art()
-        self.update_reading_home()
-        split.setSizes([220, 1170])
-        self.reading_splitter.setSizes([500, 335, 335])
+        split.setSizes([SIDEBAR_WIDTH, 1170])
         self.sync_library_rail()
-        (self.analysis_progress_widget, self.analysis_progress_label,
-         self.analysis_progress_bar, self.analysis_progress_state) = self.progress_for(None)
         view_controls = self.reading_view_controls = QWidget()
         view_row = QHBoxLayout(view_controls)
         view_row.setContentsMargins(0, 0, 4, 0)
@@ -111,15 +101,32 @@ class ReadingPageMixin(PaperTaskRuntimeMixin, PdfColumnMixin, WorkbenchColumnMix
             lambda _: view_controls.setVisible(self.workspace_stack.currentWidget() is self.splitter))
 
         self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.setInterval(500); self.timer.timeout.connect(self.save_notes)
-        self.notes.textChanged.connect(lambda: self.timer.start())
         self.position_timer = QTimer(self); self.position_timer.setSingleShot(True)
         self.position_timer.setInterval(600); self.position_timer.timeout.connect(self.persist)
-        for browser in self.findChildren(MarkdownBrowser): browser.async_math = True
-        self.chat.external_math = True
-        self.chat.mathUpdated.connect(self.render_chat)
         resize_fixed_text_controls(self)
         self.reload()
         self.statusBar().showMessage("学习记录仅保存在本机；AI 操作会将必要文本发送到配置的模型 API。")
+
+    def ensure_reading_panes(self):
+        """Build the three hidden columns only when opening a paper or a reading preset."""
+        if self.reading_panes:
+            return
+        button, header = self._reader_controls
+        reader = self.build_pdf_column(button, header)
+        workspace = self.build_workbench_column(button, header)
+        chat = self.build_followup_column(button, header)
+        self.reading_panes = reader, workspace, chat
+        self.reading_splitter.setSizes([500, 335, 335])
+        (self.analysis_progress_widget, self.analysis_progress_label,
+         self.analysis_progress_bar, self.analysis_progress_state) = self.progress_for(None)
+        self.notes.textChanged.connect(lambda: self.timer.start())
+        for browser in self.reading_splitter.findChildren(MarkdownBrowser):
+            browser.async_math = True
+        self.chat.external_math = True
+        self.chat.mathUpdated.connect(self.render_chat)
+        self.refresh_reading_skills()
+        self.update_reader_art()
+        resize_fixed_text_controls(self.reading_splitter)
 
     def update_reading_home(self):
         at_home = self.paper is None
@@ -155,7 +162,7 @@ class ReadingPageMixin(PaperTaskRuntimeMixin, PdfColumnMixin, WorkbenchColumnMix
             self.show_reader()
             return
         if self.splitter.sizes()[0] == 0:
-            self.splitter.previous_widths.setdefault(0, 220)
+            self.splitter.previous_widths.setdefault(0, SIDEBAR_WIDTH)
         self.splitter.toggle(0)
         self.sync_library_rail()
 
@@ -167,11 +174,12 @@ class ReadingPageMixin(PaperTaskRuntimeMixin, PdfColumnMixin, WorkbenchColumnMix
             self.view_mode_buttons[self.current_view_mode].setChecked(True)
             return
         if self.reading_content.currentWidget() is self.reading_home:
+            self.ensure_reading_panes()
             self.reading_content.setCurrentWidget(self.reading_splitter)
         available = max(sum(self.splitter.sizes()), self.splitter.width())
-        library_width = 220 if mode == 4 else 0
+        library_width = SIDEBAR_WIDTH if mode == 4 else 0
         self.splitter.setSizes([library_width, max(0, available - library_width)])
-        self.splitter.previous_widths[0] = 220
+        self.splitter.previous_widths[0] = SIDEBAR_WIDTH
         inner_width = max(sum(self.reading_splitter.sizes()), self.reading_splitter.width())
         if mode == 4:
             preview = min(500, max(0, inner_width - 2 * 180))
@@ -306,7 +314,11 @@ class ReadingPageMixin(PaperTaskRuntimeMixin, PdfColumnMixin, WorkbenchColumnMix
                 kwargs['cancel'] = cancel
             if reading_skill:
                 from lumileaf.services.reading_skills import reading_prompt
-                prompt = reading_prompt(root, reading_skill, question)
+                from lumileaf.research_agent.context_capacity import input_capacity, byte_size
+                budget = input_capacity(config)
+                if budget is not None:
+                    budget -= sum(byte_size(m["content"]) for m in messages) + 1
+                prompt = reading_prompt(root, reading_skill, question, budget=budget)
                 messages[-1]["content"] = prompt + "\n" + messages[-1]["content"]
             return window_module.complete(config, key, messages, **kwargs)
         return self.task(invoke, done, on_chunk=progress, on_error=on_error,

@@ -311,6 +311,17 @@ class SynthesisTests(TestCase):
     def test_ignored_reread_cannot_be_approved(self):
         self.final = "无依据地改称允许覆盖【E1】。"
         self.assertEqual(self.execute()[0], "未发布")
+        self.assertEqual(len(self.calls), 7)
+        self.assertEqual(len(self.audits), 1)
+        self.assertEqual(self.state["supplement_count"], 1)
+        self.assertIn("未引用定向补读", self.patch["errors"]["B2"])
+        self.assertNotIn("publication", self.state)
+
+    def test_failed_edit_does_not_overrun_last_call(self):
+        self.final = "不合法【E999】"
+        self.assertEqual(self.execute(max_model_calls=6)[0], "未发布")
+        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(self.state["revision_history"][0]["rescue"], [])
         self.assertNotIn("publication", self.state)
 
     def test_block_number_fix_needs_no_model_call(self):

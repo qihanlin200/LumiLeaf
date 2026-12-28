@@ -1,4 +1,3 @@
-import asyncio
 import json
 import re
 from time import monotonic
@@ -78,7 +77,14 @@ def api_response_error(response):
                 'context_length', 'context window', 'context length', 'too many tokens',
                 'token limit', 'prompt too long', 'input too long', 'maximum context',
                 'max context', '上下文长度', '上下文窗口')):
-            return ModelContextLimitError('论文正文超出模型上下文容量，正在改用分段阅读。')
+            error = ModelContextLimitError('论文正文超出模型上下文容量，正在改用分段阅读。')
+            # Never infer the limit from the number of tokens the client requested.
+            match = re.search(
+                r'(?:max(?:imum)? context (?:length|window)(?: of this model)?|最大上下文(?:长度|窗口))'
+                r'\s*(?:is|of|为|[:：=])?\s*([1-9][\d,]*)\s*(?:tokens?\b|个令牌)', detail)
+            if match:
+                error.context_window = int(match[1].replace(',', ''))
+            return error
     return ValueError(api_error_message(response.status_code))
 
 
@@ -89,6 +95,8 @@ def client_options(url):
 
 
 async def cancellable_stream(url, headers, payload, consume, cancel, request_id=""):
+    import asyncio
+
     async def read():
         async with httpx.AsyncClient(**client_options(url)) as client:
             request_payload = payload
@@ -196,6 +204,7 @@ def complete(config, key, messages, on_chunk=None, *, cancel=None, on_usage=None
             return False
 
         if cancel is not None:
+            import asyncio
             asyncio.run(cancellable_stream(url, headers, payload, consume, cancel, request_id))
         else:
             with httpx.Client(**client_options(url)) as client, client.stream("POST", url, headers=headers, json=payload) as response:

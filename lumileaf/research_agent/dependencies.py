@@ -1,6 +1,15 @@
 """Task numbers in plans are one-based. Internal indices are zero-based."""
 
 
+def task_label(number):
+    """Use A…Z, AA…AZ, etc. for one-based task IDs."""
+    label = ""
+    while number > 0:
+        number, remainder = divmod(number - 1, 26)
+        label = chr(65 + remainder) + label
+    return label
+
+
 def dependencies(tasks):
     """Preserve legacy parallel groups. Reject invalid edges, never guess independence."""
     if any("depends_on" in task for task in tasks):
@@ -88,7 +97,7 @@ def refine_plan(tasks, entries):
             parents = [p for p in parents if by_parent[p]["kind"] == "required"]
             task["input_needs"] = {str(numbers[p]): by_parent[p]["output"] for p in parents}
         task["depends_on"] = list(dict.fromkeys(numbers[p] for p in parents))
-        signature = (task["role"], task["question"], task["query"], task["external_query"],
+        signature = (task.get("domain"), task["role"], task["question"], task["query"], task["external_query"],
                      tuple(tuple(sorted(r.items())) for r in task.get("reads", [])),
                      task["web"], tuple(sorted(task["documents"])), tuple(task["depends_on"]),
                      tuple(sorted(task.get("input_needs", {}).items())))

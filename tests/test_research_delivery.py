@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from lumileaf.research_agent.delivery import expands_scope, delivery_for
+from lumileaf.research_agent.delivery import expands_scope, delivery_for, measurement_scope
 from lumileaf.research_agent.nodes.plan import plan_node
 from lumileaf.research_agent.operations import RunLimit
 from lumileaf.research_agent.publication import release
@@ -14,6 +14,12 @@ from lumileaf.research_agent.workflow import execute
 
 
 class DeliveryTests(TestCase):
+    def test_measurement_units_only_for_cost_and_latency_questions(self):
+        for text in ("批量任务耗时可否外推？", "每千条成本", "estimate inference latency"):
+            self.assertIn("分母", measurement_scope(text))
+        self.assertFalse(measurement_scope("如何对比两种更新机制？"))
+        self.assertFalse(measurement_scope(None))
+
     def setUp(self):
         self.config = {"model": "offline"}
         self.source = dict(id="d", kind="text", title="ACE", text="ACE uses feedback.")

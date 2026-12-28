@@ -142,7 +142,19 @@ class ClarificationList(QWidget):
             number = label(str(index + 1), "ClarificationNumber")
             number.setAlignment(Qt.AlignmentFlag.AlignCenter)
             line.addWidget(number, 0, Qt.AlignmentFlag.AlignVCenter)
-            line.addWidget(label(option, wrap=True), 1)
+            description = label(option, wrap=True)
+            line.addWidget(description, 1)
+            if len(option) > 80:
+                brief = option[:80] + "…"
+                description.setText(brief)
+                more = QPushButton("展开")
+                more.setCheckable(True)
+                more.setFlat(True)
+                def toggle(on, field=description, full=option, short=brief, button=more):
+                    field.setText(full if on else short)
+                    button.setText("收起" if on else "展开")
+                more.toggled.connect(toggle)
+                line.addWidget(more)
             mark = label("", "ResearchOverviewAccent")
             mark.setMinimumWidth(20)
             mark.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)

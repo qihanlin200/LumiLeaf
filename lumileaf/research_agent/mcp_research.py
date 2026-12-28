@@ -34,7 +34,7 @@ def method_hint(services):
               if "mcp.git" in services else "")
     names = [f"{k} {CATALOG[k].name} {','.join(opt['tools'])}"
              for k, opt in services.items()]
-    return ('如需这些公开来源，在 JSON 增加 mcp 数组，最多两项，格式为'
+    return ('如需这些公开来源，在 JSON 增加 mcp 数组，按需选择互补服务，格式为'
             '{"service":"mcp.arx","tool":"get_abstract","target":"1706.03762"}。'
             '只能选下列已授权工具。target 仅用提问中出现的公开标识、库名、文件路径、提交号或检索词。'
             '仅查本地时留空。Context7 查文档时填库名，Hugging Face 填组织/模型。'
@@ -114,7 +114,7 @@ def requests_for(query, services, proposals, *, question=None):
     """No arbitrary URLs, raw tool arguments, history, or local evidence from the model."""
     question = query if question is None else question
     targets = {}
-    for row in proposals[:2] if isinstance(proposals, list) else ():
+    for row in proposals if isinstance(proposals, list) else ():
         if not isinstance(row, dict):
             continue
         key, tool, target = (row.get(k) for k in ("service", "tool", "target"))
@@ -151,7 +151,7 @@ def requests_for(query, services, proposals, *, question=None):
                 targets[key] = ("query-docs" if "query-docs" in tools else tools[0], match[1])
         elif key == "mcp.oa" and "openalex" in query.lower() and "search_works" in tools:
             targets[key] = ("search_works", query)
-    return list(targets.items())[:2]
+    return list(targets.items())
 
 
 def _github(repo, tool, target):
@@ -288,13 +288,13 @@ def retrieve(query, run, capabilities, limit, send):
         def charge(name):
             nonlocal first
             if not first:
-                limit.allowance.charge("searches")
+                limit.allowance.charge("searches", channel=key)
             first = False
             send("trace", f"调用工具 · MCP · {CATALOG[key].name} · {name}")
         try:
             limit.before_dispatch()
             # Reserve the first read before even opening a connection.
-            limit.allowance.charge("searches")
+            limit.allowance.charge("searches", channel=key)
             row = read(key, services[key], tool, target, question if key == "mcp.git" else query,
                        check=limit.before_dispatch, charge=charge)
             limit.before_dispatch()

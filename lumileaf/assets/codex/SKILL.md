@@ -17,7 +17,7 @@ If MCP tools are not installed, use the installed LumiLeaf command below. The un
 @COMMAND@
 ```
 
-- `doctor` checks the connection and returns counts. Use it to diagnose missing data. If the launcher has moved, update the integration in LumiLeaf under 系统设置 → 连接器 → 在 Codex 中使用 LumiLeaf.
+- `doctor` checks the connection and returns counts. Use it to diagnose missing data. If the launcher has moved, update the integration in LumiLeaf under 系统设置 → 连接器 → Agent 技能.
 - `papers [TITLE_FRAGMENT] [--offset 0 --limit 20]` lists active papers. Resolve the title to a full ID. Disambiguate similar titles before choosing a paper.
 - `find PAPER_ID 'query terms' [--limit 8]` ranks original passages. Use terms in the paper's language. Check context using `read PAPER_ID --page 1 --count 3` (1–10 pages per call, numbered from 1). Cite the paper title and page. An empty extraction does not establish that a claim is absent.
 - `report PAPER_ID --mode quick|full|deep` reads an existing quick, full or segmented reading report.
@@ -32,4 +32,4 @@ Only use these commands when the user requests a new LumiLeaf model analysis or 
 - `analyze PAPER_ID --mode quick|full|deep --use-model` generates a new reading report.
 - `research --paper ID1 --paper ID2 --question 'question' --use-model` runs the LumiLeaf research workflow on one or more selected local papers. Repeat --paper for each requested paper. No web search. Relay any clarification request.
 
-Results are returned to Codex as JSON. They do not modify desktop records. Preserve caveats and use the returned reference tags to identify supporting papers and pages.
+Results are returned to the calling agent as JSON. They do not modify desktop records. Preserve caveats and use the returned reference tags to identify supporting papers and pages.

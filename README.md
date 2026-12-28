@@ -44,7 +44,9 @@ The main agent can answer directly, look up a fact, or choose among the enabled 
 
 The library includes 14 built-in tools, six outbound [MCP services](docs/research_agent/MCP.md) and the local LumiLeaf MCP Server. With deep search enabled, the Bright Data SERP API finds web pages. The optional Bright Data MCP service reads up to three results per search. A public URL in the question can skip search. If retrieval fails, snippets remain labeled as snippets.
 
-When a claim needs more evidence, the agent can read more passages and reassess the result. If the new material affects an analysis, it revisits that task and its dependents. An independent review can send the draft back for edits, approve all or part of it, or withhold publication and explain why. The agent can revise the draft once. After local checks of citations, scope, evidence snapshots and permissions, the report states that the revision has not undergone a second review.
+When a claim needs more evidence, the agent can read more passages and reassess the result. If the new material affects an analysis, it revisits that task and its dependents. An independent review can send the draft back for edits, approve all or part of it, or withhold publication and explain why.
+
+For local edits, LumiLeaf checks each paragraph and keeps valid changes. The reviewer can allow minor wording issues to stand or authorize replacing an unsupported aside with a note about missing evidence. If time and budget allow, the agent makes at most one further attempt on paragraphs with unresolved critical issues. If those issues persist, LumiLeaf keeps the draft unpublished. Published revisions pass local checks of citations, scope, evidence snapshots and permissions and carry a notice that they have not undergone a second review.
 
 You can also [import read-only OpenAPI tools](docs/research_agent/OpenAPI.md). Each public HTTPS GET operation has its own permissions and starts disabled.
 
@@ -77,15 +79,17 @@ Each paper can have multiple independent conversations. Revisit earlier question
 Open **System Settings → Connectors**, choose a local skills directory (default `~/.codex/skills`), then select **Connect → Manage skills**. LumiLeaf reads `<name>/SKILL.md` in that directory and its `.system` subdirectory. Search for Codex in the capability library and enable only skills you trust.
 
 - **Reading** lets you select a skill per paper for quick, full and segmented reading and follow-up questions.
-- **Research** matches enabled skills to the question. Type `$skill-name` to request a specific skill. Project and session restrictions still apply.
+- **Research** matches enabled skills to the question. Type `@` in the main chat to search available skills by name, purpose, or ID. Click a result or press Enter to select it, then type and send your question. You can also use `$skill-name` for an enabled Codex skill. Project and session restrictions still apply.
 
 Skill descriptions, instructions and relevant reference text may be sent to the configured model. The connector does not run scripts or connect to Codex accounts or plugin services. Disconnecting clears the skill permissions in LumiLeaf and leaves the original files intact.
 
-### Use LumiLeaf in Codex
+### Use LumiLeaf in other agents
 
-In **System Settings → Connectors → Use LumiLeaf in Codex**, select **Install to Codex**. In a new Codex chat, try `$lumileaf Find the attention papers in my library and cite relevant passages by page.` You can also inspect saved research reports or request a new LumiLeaf analysis.
+In **System Settings → Connectors**, select **Install skill** next to Codex or Claude Code. In Claude Code, try /lumileaf List my papers. For other local agents supporting SKILL.md and shell commands, select **Add Agent**, enter a name and the skills directory, then install the skill from the list. Each installation is managed separately. Local edits are preserved. For MCP clients, choose the MCP pairing option in **Add Agent** and paste the copied configuration into the client. Installing a skill does not grant data access.
 
-For a source checkout, activate its virtual environment and run `python -m lumileaf.cli install-skill`. The installed skill uses the current checkout and interpreter. Update the skill in Connectors if you move them. Reading saved material does not invoke the LumiLeaf model. New analyses and research require `--use-model` and may incur provider charges. Research uses only the specified local papers. Results return to Codex without changing desktop records. Removing the skill is independent of disconnecting the local skills folder.
+In a new Codex chat, try `$lumileaf Find the attention papers in my library and cite relevant passages by page.` You can also inspect saved research reports or request a new LumiLeaf analysis.
+
+For a source checkout, activate its virtual environment and run `python -m lumileaf.cli install-skill`. The installed skill uses the current checkout and interpreter. Update the skill in Connectors if you move them. Reading saved material does not invoke the LumiLeaf model. New analyses and research require `--use-model` and may incur provider charges. Research uses only the specified local papers. Results return to the calling agent without changing desktop records. Removing the skill is independent of disconnecting the local skills folder.
 
 ### LumiLeaf MCP Server and permissions
 

@@ -5,9 +5,6 @@ metadata:
   lumileaf-editor: stages
   lumileaf-id: medicine
   lumileaf-when: 课题主要讨论医学研究、临床证据或生物医学结论；一般生活建议不必加载
-  lumileaf-min_tasks: '2'
-  lumileaf-max_tasks: '3'
-  lumileaf-max_supplements: '2'
   lumileaf-default_external_source: academic
 ---
 

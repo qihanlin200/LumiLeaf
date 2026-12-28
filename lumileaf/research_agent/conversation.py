@@ -1,5 +1,6 @@
 """Bounded dialogue for the coordinator, separate from evidence and private drafts."""
-from .evidence_context import evidence_number, level
+from .context_capacity import byte_size
+from .evidence_context import evidence_number, level, quality_text
 from .nodes.review import validate
 from .memory import current_record, dependencies_for_turn
 from .operations import CITATION, json_object
@@ -61,10 +62,10 @@ def _outcome(run):
         return f"本轮{status}。{detail}未交付正式结果。"
     if status not in ("已完成", "部分完成", "等待补充") or not run.get("answer"):
         return ""
-    if state.get("requirements") and not state.get("publication"):
+    if state.get("requirements") and not state.get("publication") and not state.get("model_fallback"):
         return ""
     if (state.get("publication") or {}).get("verdict") == "REVISED":
-        return "以下是按审核意见修改一次的报告，修改稿未复审。\n" + run["answer"]
+        return quality_text(state) + "。\n" + run["answer"]
     if status == "等待补充":
         return "待用户补充（选项只是建议，尚未确认）：" + run["answer"]
     return ("部分完成，仅限已发布内容。\n" if status == "部分完成" else "") + run["answer"]
@@ -78,12 +79,12 @@ def side_messages(run):
     """Keep answered side conversations separate from commands and outstanding questions."""
     answered = [entry for entry in run.get("interactions", [])
                 if entry.get("action") == "question" and entry.get("reply")]
-    return [dict(role=role, content=historical(entry[key])) for entry in answered[-4:]
+    return [dict(role=role, content=historical(entry[key])) for entry in answered
             for role, key in (("user", "question"), ("assistant", "reply"))]
 
 
 def recent_messages(space, previous, allowed, *, bindings=None, live=None,
-                    for_map=False, report_only=False):
+                    for_map=False, report_only=False, budget=None):
     """Keep the latest eligible exchanges in order, without copying nested histories."""
     session = space.get("session_id", "default")
     eligible = [r for r in previous if r.get("session_id", "default") == session
@@ -119,11 +120,15 @@ def recent_messages(space, previous, allowed, *, bindings=None, live=None,
         if side:
             brief = "\n".join(("问：" if m["role"] == "user" else "答：") + m["content"] for m in side)
             reply += "\n〔研究期间的临时对话，仅供理解指代〕\n" + brief
+        if budget is not None:
+            size = byte_size(question) + byte_size(reply)
+            if size > budget:
+                # Never replace a newer answer by an unrelated older one.
+                break
+            budget -= size
         pairs.append((question, reply))
         if bindings is not None:
             bindings.insert(0, deps)
-        if len(pairs) >= 8:
-            break
     return [dict(role=role, content=value) for q, a in reversed(pairs)
             for role, value in (("user", q), ("assistant", a))]
 

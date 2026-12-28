@@ -80,11 +80,13 @@ class AgentSkillTests(unittest.TestCase):
                 self.assertIn(entry.steps.split("|")[0], branch)
                 self.assertLess(len(branch.encode()), 1024)
 
-    def test_only_two_matching_local_references_are_read(self):
+    def test_matching_local_references_follow_available_space(self):
         folder = cap.method_folder("method.stats")
         doc = skills.read(folder)
         prompt = skills.instructions(doc, folder, "贝叶斯 效应量 统计检验 报告规范")["answer"]
-        self.assertEqual(prompt.count("\n[references/"), 2)
+        self.assertGreater(prompt.count("\n[references/"), 2)
+        constrained = skills.instructions(doc, folder, "贝叶斯 效应量", budget=len(doc.body.encode()))["answer"]
+        self.assertNotIn("\n[references/", constrained)
         self.assertIn(doc.body, prompt)
         self.assertNotIn("[scripts/", prompt)
         external = self.root / "external.md"
@@ -109,11 +111,12 @@ class AgentSkillTests(unittest.TestCase):
         self.assertIn(key, enabled["skills"])
         self.assertNotIn("Bash", enabled["tools"])
         self.assertNotIn(key, cap.runtime_settings(config, None, {key: {"enabled": False}})["skills"])
-        loaded = domain_registry.load_domain_skill(key, question="综述模板")
+        room = len(data["document"].body.encode()) + 4096
+        loaded = domain_registry.load_domain_skill(key, question="综述模板", budget=room)
         self.assertIn(data["document"].body, loaded.instructions["answer"])
         self.assertIn("[assets/review_template.md]\n", loaded.instructions["answer"])
         self.assertIn("[Literature Review Title]", loaded.instructions["answer"])
-        self.assertLessEqual(len(loaded.instructions["answer"].encode()), len(data["document"].body.encode()) + skills.REFERENCE_BYTES + 640)
+        self.assertLessEqual(len(loaded.instructions["answer"].encode()), room + 640)
         self.assertLess(len(loaded.instructions["subtask"]), len(loaded.instructions["answer"]))
         self.assertNotIn("[assets/review_template.md]\n", loaded.instructions["subtask"])
         self.assertNotIn(files["scripts/generate_pdf.py"].decode(), loaded.instructions["answer"])

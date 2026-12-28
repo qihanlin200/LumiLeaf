@@ -1,12 +1,13 @@
 """Independent draft review. A reviewer selects text, never authors published text."""
 from lumileaf.services.analysis import ModelContextLimitError
 
+from ..context_capacity import input_capacity
 from ..decisions import fits, record
 from ..review_read import readable_sources, repair_available, return_to_source
 from ..synthesis import article_task, paragraph_sources
 from ..evidence_context import citations
 from ..review_materials import ReviewSpaceError, review_plan, review_sources
-from ..review_protocol import bind_review, encode, read_record, review_form, review_instruction
+from ..review_protocol import bind_review, check_batch, encode, read_record, review_form, review_instruction
 from ..inquiry import review_goals
 from ..path_events import enter_path
 from ..policy import Exhausted
@@ -25,6 +26,16 @@ def _basis(run, state, evidence):
         state.get("questions"), state.get("claims"), state.get("review_read"), run.get("scope"),
         purpose(state), state.get("new_refs"), state.get("delivery_view", {}).get("reread"), evidence,
     ])
+
+
+def draft_key(state, evidence, draft):
+    """Do not transfer publication or edit rights. Only an unchanged draft may re-enter review."""
+    return content_id([draft, state.get("draft_blocks"), state.get("goal"), state.get("focus"),
+                       state.get("subject"), state.get("goal_version"), state.get("plan_version"),
+                       state.get("requirements"), state.get("questions"), state.get("claims"),
+                       state.get("delivery_view"), state.get("contract"), state.get("conflicts"),
+                       [{k: v for k, v in row.items() if k not in ("source_version_id", "evidence_id")}
+                        for row in evidence]])
 
 
 def fingerprint(run, state, draft, evidence):
@@ -89,6 +100,7 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
     state["draft_blocks"] = blocks
     enter_path(state, "audit")
     emit("trace_scope", "audit")
+    state["draft_key"] = draft_key(state, evidence, draft)
     publish("审查")
     stamp = fingerprint(run, state, draft, evidence)
     cited = citations(draft)
@@ -106,8 +118,12 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
         audit["reread"] = reread
     if "\n\n".join(blocks) != draft and blocks != split_blocks(draft):
         return withhold(state, publish, emit, "待审草稿与段落快照不一致，需重新核对。")
+    if missing:
+        emit("trace", "无法回读的引用 · " + "、".join(f"E{n}" for n in missing))
     if not any(i not in invalid and citations(b) for i, b in enumerate(blocks, 1)):
         reason = "正文缺少可回读的原文引用。"
+        if missing:
+            reason += "缺少原文 " + "、".join(f"E{n}" for n in missing) + "。"
         if invalid:
             reason += "请核对引用编号、原文范围和页码，涉及段落 " + "、".join(f"B{i}" for i in invalid) + "。"
         audit.update(verdict="未发布", failure="引用校验", error=reason)
@@ -139,25 +155,71 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
         context["reread"] = [f"E{n}" for n in reread]
     context["form"] = review_form(context)
     instruction = review_instruction(state, context)
-    try:
-        batches, estimate = review_plan(state, evidence, order, protected, instruction, context, model_config)
+
+    def dispatch_batches(config):
+        batches, estimate = review_plan(state, evidence, order, protected, instruction, context, config)
         audit["input_estimate"] = estimate
-        if len(batches) != 1:
-            raise ReviewSpaceError("完整引用无法装入一次审核，请缩小材料范围或使用更长上下文。")
-        refs, body, excerpts = batches[0]
-        context["evidence"] = body
-        emit("trace", f"一次审核 · {len(refs)} 条原文 · 节选 {len(excerpts)} 条")
-        limit.check()
-        if stamp != fingerprint(run, state, draft, evidence):
-            raise ReviewSpaceError("审核前依据或目标发生变化。")
-        response = assess(instruction, encode(context))
-        audit.update(visible=refs, skipped=missing, excerpts=excerpts,
-                     batches=[dict(visible=refs, chars=len(body), excerpts=excerpts)])
-        raw = read_record(response)
+        if len(batches) > 1 and not fits(limit, len(batches)):
+            raise ReviewSpaceError(f"一次审核需分 {len(batches)} 批核对原文，剩余时间或调用额度不足。")
+        if can_repair and not fits(limit, len(batches) + 1):
+            context.update(can_repair=False, readable={})
+        audit["excerpts"] = []
+        objections = []
+        for index, (refs, body, excerpts) in enumerate(batches, 1):
+            limit.check()
+            if not limit.current_scope() or stamp != fingerprint(run, state, draft, evidence):
+                raise ReviewSpaceError("审核期间依据或目标发生变化。")
+            label = "一次审核" if len(batches) == 1 else f"引用核对 {index}/{len(batches)}"
+            emit("trace", f"{label} · {len(refs)} 条原文 · 节选 {len(excerpts)} 条")
+            context["evidence"] = body
+            batch = dict(visible=refs, chars=len(body), excerpts=excerpts)
+            if index < len(batches):
+                objection = check_batch(assess, context, refs, "")
+                batch["verdict"] = "REWORK" if objection else "PASS"
+                if objection:
+                    issues = objection.get("issues")
+                    if not isinstance(issues, list) or not issues or not all(isinstance(i, dict) for i in issues):
+                        raise ReviewFormatError("分批核对退回但缺少具体问题。")
+                    objections.extend(issues)
+            else:
+                if audit["visible"]:
+                    context["prechecked"] = [f"E{n}" for n in audit["visible"]]
+                response = assess(instruction, encode(context))
+            audit["batches"].append(batch)
+            audit["visible"].extend(refs)
+            audit["excerpts"].extend(excerpts)
+            checked = set(audit["visible"])
+            audit["skipped"] = [n for n in order if n not in checked] + missing
+        return read_record(response), objections
+
+    try:
+        try:
+            raw, objections = dispatch_batches(model_config)
+        except ModelContextLimitError as exc:
+            # Only a rejected first request can be repartitioned. Never repeat
+            # a completed check or resume after the model started to respond.
+            window = getattr(exc, "context_window", None)
+            if (audit["batches"] or getattr(exc, "partial_output", False)
+                    or type(window) is not int or window <= 0 or not fits(limit, 1)):
+                raise
+            config = dict(model_config or {}, context_window=window)
+            estimate = audit["input_estimate"]
+            if input_capacity(config) >= estimate["fixed"] + estimate["available"]:
+                raise
+            emit("trace", f"模型返回上下文窗口 {window} tokens · 重新安排引用核对")
+            raw, objections = dispatch_batches(config)
+        audit["batches"][-1]["verdict"] = (raw.get("verdict") if raw.get("verdict") in
+                                           ("PASS", "LIMITED", "REWORK") else "无效")
         audit["protocol"] = "form" if "coverage" in raw else "legacy"
         if isinstance(raw.get("coverage"), list):
             audit["coverage"] = raw["coverage"]
         bound = bind_review(raw, context)
+        if objections:
+            # A later coverage decision cannot override a citation objection.
+            other = bound.get("issues") or []
+            if not isinstance(other, list):
+                raise ReviewFormatError("审核意见格式错误。")
+            bound = dict(verdict="REWORK", issues=objections + other, reason="分批核对发现引用问题。")
         result = scoped_review(state, bound)
         if result is not bound:
             audit["scope_adjusted"] = True
@@ -187,7 +249,6 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
     audit["reason"] = reason
     verdict = result.get("verdict")
     audit["model_verdict"] = verdict if verdict in ("PASS", "LIMITED", "REWORK") else "无效"
-    audit["batches"][-1]["verdict"] = audit["model_verdict"]
 
     if verdict == "REWORK":
         audit["verdict"] = "REWORK"
@@ -288,7 +349,7 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
 def revision_stamp(run, state, evidence):
     audit = state["final_reviews"][0]
     return content_id([fingerprint(run, state, state["draft"], evidence),
-                       audit["visible"], audit.get("coverage"), audit["issues"]])
+                       audit["visible"], audit.get("coverage"), audit["issues"], audit["invalid_blocks"]])
 
 
 def finish_revision(summary, *, run, state, evidence, publish, emit):
@@ -300,9 +361,18 @@ def finish_revision(summary, *, run, state, evidence, publish, emit):
     cited = citations(summary)
     originals, _ = review_sources(state, evidence, cited)
     visible = set(audit["visible"]).union(state["delivery_view"]["visible"])
-    if (receipt["after"] != content_id(blocks) or summary != "\n\n".join(blocks)
+    if (receipt.get("failed") or receipt["after"] != content_id(blocks) or summary != "\n\n".join(blocks)
             or set(receipt["issues"]) != {i["id"] for i in issues}):
         return withhold(state, publish, emit, "修订记录与正文不一致。")
+    unchanged = set(receipt.get("unchanged", []))
+    gaps = set(receipt.get("gaps", []))
+    if not receipt.get("rewrite_article"):
+        changed = set(receipt["blocks"])
+        if (changed | unchanged != {i["block"] for i in issues} or changed & unchanged
+                or not gaps <= changed or any(
+                    (i["block"] in unchanged and i.get("severity") != "minor")
+                    or (i["block"] in gaps and i.get("severity") != "evidence") for i in issues)):
+            return withhold(state, publish, emit, "修订范围与审核意见不一致。")
     if not cited or invalid_citation_blocks(blocks, visible.intersection(originals)):
         return withhold(state, publish, emit, "修订稿缺少有效原文引用或存在无法定位的引用。")
     if state.get("review_read") and not receipt.get("new_refs"):
@@ -312,10 +382,16 @@ def finish_revision(summary, *, run, state, evidence, publish, emit):
     if any(goal.get("kind") == "execution" for goal in state["requirements"]):
         return withhold(state, publish, emit, "缺少实际运行记录，无法仅凭修订稿确认执行结果。")
     for item in issues:
-        item["status"] = "已修改，未复审"
+        if item["block"] in unchanged:
+            item["status"] = "轻微问题，保留原文"
+        elif item["block"] in gaps:
+            item["status"] = "已标注缺证"
+        else:
+            item["status"] = "已修改，未复审"
     for goal in state["requirements"]:
         goal.update(status="未复审", refs=[])
-    state.update(draft=summary, quality="已按审核意见修改一次，未复审")
+    quality = "修订稿未复审" if receipt["blocks"] else "仅余轻微问题，保留原文"
+    state.update(draft=summary, quality=quality)
     state.pop("stop_reason", None)
     state["delivery_view"].update(cited=cited, paragraphs=paragraph_sources(
         blocks, {}, range(1, len(blocks)+1), evidence))
@@ -323,6 +399,10 @@ def finish_revision(summary, *, run, state, evidence, publish, emit):
                              answer_id=content_id(summary), cited=cited)
     enter_path(state, "result")
     record(state, "revised", state["quality"])
+    changes = receipt.get("citation_changes", {})
+    if receipt["blocks"]:
+        emit("trace", "修订段落 · " + "、".join(f"B{i}" for i in receipt["blocks"])
+             + " · 引用变化 " + ("，".join(f"{k} {v['before']} → {v['after']}" for k, v in changes.items()) or "无"))
     emit("trace", "修订完成 · 已核对引用范围和修改记录，未再次调用模型审核")
     emit("trace_scope", "result")
     return {"route": "deliver", "summary": summary}

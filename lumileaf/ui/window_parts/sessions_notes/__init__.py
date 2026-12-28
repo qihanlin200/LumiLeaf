@@ -96,7 +96,7 @@ class SessionsNotesMixin:
     def switch_session(self, identifier):
         if not self.paper or self.busy: return
         self.paper['active_session'] = identifier; ensure_sessions(self.paper)
-        self.clear_quote(); self.question.clear(); self.persist(); self.render_chat()
+        self.clear_quote(); self.question.clear(); self.persist(); self.render_chat(follow_latest=True)
 
     def session_history(self):
         if not self.paper: return

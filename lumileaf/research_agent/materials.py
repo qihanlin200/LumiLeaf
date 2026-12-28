@@ -46,7 +46,8 @@ def ranked_candidates(evidence, query, role="", inherited=0, *, prefer_methods=F
                 score += 8
             if not experimental and title & {"updates", "algorithm", "implementation", "architecture"}:
                 score += 8
-        if len(text) < 80 and not item.get("table"):
+        if (len(text) < 80 and not item.get("table")
+                and not (tokens.intersection(terms(text)) and re.search(r"\d|\b[A-Z][\w-]+\b", text))):
             score -= 2
         if REFERENCE.match(text) and not re.search(r"引用|参考文献|bibliograph|references", query, re.I):
             score -= 25
@@ -110,6 +111,8 @@ def render_passage(n, row, origin, spans=None):
 
 
 def selectable(item):
+    if item.get("original_url") and item.get("level") == "原文":
+        return True
     return item.get("kind") == "paper" and any(item.get(key) for key in
                                                 ("reading", "object_type", "table", "block_ends"))
 
@@ -167,8 +170,9 @@ def pack(evidence, order, budget, query, *, focus=(), byte_limit=True, saved=Non
                 excerpts[n] = spans
             budget -= size(chosen[n])
 
-    # Leave at least half the writing window for other sources and counterexamples.
-    reserve = budget // 2
+    # Price a complete anchor for every other priority source before allocating extras.
+    anchors = [select(n, budget, minimum=True) for n in primary if n not in pinned]
+    reserve = min(sum(size(a[0]) for a in anchors if a), budget * len(anchors) // (len(anchors) + len(pinned) or 1))
     if pinned and sum(size(render(n)) for n in order) <= budget:
         pinned = ()
     for n in order:
@@ -272,7 +276,7 @@ def missed_pages(evidence, skipped, inherited, excerpts=(), visible=()):
     return " / ".join(dict.fromkeys(sections))
 
 
-def supplement_refs(evidence, candidates, query, role, *, reopen=(), maximum=6, prefer_methods=False):
+def supplement_refs(evidence, candidates, query, role, *, reopen=(), maximum=None, prefer_methods=False):
     """Keep stable citation IDs when a directed read revisits a skipped candidate."""
     known = {signature(item): n for n, item in enumerate(evidence, 1)}
     refs, reused = [], []
@@ -288,6 +292,6 @@ def supplement_refs(evidence, candidates, query, role, *, reopen=(), maximum=6, 
             evidence.append(item)
             ref = known[key] = len(evidence)
         refs.append(ref)
-        if len(refs) >= maximum:
+        if maximum is not None and len(refs) >= maximum:
             break
     return refs, reused

@@ -4,7 +4,7 @@ import time
 from unittest.mock import patch
 
 import httpx
-from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QUrl
 from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractSlider
@@ -35,6 +35,74 @@ class SessionTests(WindowTestCase):
     def submit(self, question, model):
         self.w.composer.setPlainText(question)
         return self.run_action(self.w.start, model)
+
+    def start_pending_turn(self):
+        w = self.w
+        w.composer.setPlainText("解释上下文演化")
+        with patch.object(self.window.pool, "start"):
+            w.start()
+        self.app.processEvents()
+        return w.turn_rows[w.active[1]["id"]]
+
+    def test_thinking_starts_before_routing_and_keeps_streamed_chat_visible(self):
+        w = self.w
+        _, reply, _, _, card = self.start_pending_turn()
+        thinking = card.thinking
+        self.assertTrue(thinking.body.isVisible())
+        self.assertTrue(thinking.duration.clock.isActive())
+        self.assertFalse(reply.isVisible())
+        self.assertNotIn("研究", thinking.rows[0].title.text())
+        thinking.body.fit()
+        self.assertGreaterEqual(thinking.body.height(), thinking.rows[0].sizeHint().height())
+        w.on_event("trace", "对话与决策 · 结合本会话上下文")
+        w.refresh_pending_trace()
+        self.assertEqual(thinking.rows[0].title.text(), "对话与决策")
+        w.on_event("workflow", (dict(mode="chat", tasks=[]), []))
+        w.on_event("chunk", "回答片段")
+        w.refresh_pending_trace()
+        self.assertIs(card.thinking, thinking)
+        self.assertEqual(thinking.status.text(), "对话中")
+        self.assertTrue(thinking.glow.isEnabled())
+        self.assertFalse(card.actions.isVisible())
+        self.assertTrue(reply.isVisible())
+        self.assertIn("回答片段", reply.text())
+        w.on_event("done", ("已完成", "完整回答"))
+        self.assertFalse(thinking.toggle.isChecked())
+        self.assertFalse(thinking.duration.clock.isActive())
+        self.assertIn("完整回答", reply.text())
+        thinking.toggle.click()
+        self.assertEqual(thinking.rows[0].title.text(), "对话与决策")
+
+    def test_lookup_progress_links_to_output_and_finishes_on_another_tab(self):
+        w = self.w
+        _, _, flow, _, card = self.start_pending_turn()
+        thinking = card.thinking
+        w.on_event("workflow", (dict(mode="lookup", tasks=[], path_step="answer"), []))
+        w.on_event("trace", "生成回答 · test · 1 段证据")
+        w.on_event("trace_model", dict(messages=[], response="资料答复"))
+        w.refresh_pending_trace()
+        self.assertTrue(thinking.body.isVisible())
+        self.assertTrue(flow.isHidden())
+        self.assertEqual(thinking.rows[-1].title.text(), "生成回答")
+        thinking.rows[-1].link.click()
+        self.assertEqual(w.tabs.currentWidget().source.toPlainText(), "资料答复")
+        w.work_tabs.setCurrentIndex(3)
+        w.on_event("done", ("已完成", "资料答复"))
+        self.assertFalse(thinking.duration.clock.isActive())
+        self.assertFalse(thinking.toggle.isChecked())
+
+    def test_routing_to_research_preserves_thinking_and_manual_fold(self):
+        w = self.w
+        _, _, flow, _, card = self.start_pending_turn()
+        thinking = card.thinking
+        thinking.toggle.click()
+        w.on_event("workflow", (dict(mode="research", tasks=[], path_step="plan"), []))
+        self.assertIs(card.thinking, thinking)
+        self.assertTrue(thinking.isVisible())
+        self.assertEqual(thinking.status.text(), "研究中")
+        self.assertFalse(thinking.toggle.isChecked())
+        self.assertTrue(flow.isVisible())
+        w.on_event("done", ("已停止", ""))
 
     def run_action(self, action, model):
         w = self.w
@@ -257,8 +325,8 @@ class SessionTests(WindowTestCase):
         self.assertTrue(topic.isExpanded())
         self.assertIs(tree.currentItem(), current)
         self.assertEqual(w.composer.toPlainText(), "草稿")
-        self.assertEqual([action.text() for action in w.memory.menu().actions()],
-                         ["会话记忆", "课题记忆", "个人偏好"])
+        self.assertIsNone(w.memory.menu())
+        self.assertEqual(w.memory.text(), "记忆管理")
 
     def test_nested_plus_adds_to_its_own_topic_and_preserves_other_draft(self):
         w = self.w
@@ -308,6 +376,127 @@ class SessionTests(WindowTestCase):
             self.w.clear_analysis(self.space)
         self.assertEqual([s["name"] for s in self.space["sessions"]], ["新会话", "自定义"])
 
+    def test_open_session_shows_latest_turn_before_loading_older_messages(self):
+        w = self.w
+        tree = w.space_list
+        first = tree.currentItem()
+        for i in range(8):
+            self.space["runs"].append(dict(id=str(i), session_id=w.visible_session,
+                                           question=f"问题 {i}", answer=f"回复 {i}\n\n" * 24,
+                                           status="已完成", workflow={}, sources=[], trace=[], evidence=[]))
+        self.create("另一个会话")
+        second = tree.currentItem()
+        area = w.discussion_space
+        bar = area.verticalScrollBar()
+
+        def click(item):
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=tree.visualItemRect(item).center())
+
+        click(first)
+        self.assertIn("7", w.turn_rows)
+        self.assertNotIn("0", w.turn_rows)
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        initial_range = bar.maximum()
+        QTest.qWait(150)
+        self.assertEqual(bar.maximum(), initial_range)
+        self.assertEqual(set(w.turn_rows), {"6", "7"})
+        for earlier in ("4", "2", "0"):
+            bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+            QTest.qWait(50)
+            self.assertIn(earlier, w.turn_rows)
+        self.assertEqual([w.turn_layout.itemAt(i).widget() for i in range(8)],
+                         [w.turn_rows[str(i)][0] for i in range(8)])
+        self.assertLess(bar.value(), bar.maximum())
+
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+        w.render()
+        QTest.qWait(40)
+        self.assertEqual(bar.value(), 0)
+        click(first)
+        QTest.qWait(40)
+        self.assertEqual(bar.value(), bar.maximum())
+
+        click(second)
+        QTest.qWait(40)
+        self.assertEqual(bar.maximum(), 0)
+        w.work_tabs.setCurrentIndex(4)
+        click(first)
+        self.assertTrue(w.knowledge.isVisible())
+        w.work_tabs.setCurrentIndex(0)
+        QTest.qWait(70)
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+
+    def test_short_turns_fill_the_viewport_when_hidden_workspace_opens(self):
+        w = self.w
+        self.window.toggle_research()
+        for i in range(16):
+            self.space["runs"].append(dict(id=str(i), question="问题", answer="回复", status="已完成",
+                                           workflow={}, sources=[], trace=[], evidence=[]))
+        w.switch_space()
+        self.window.toggle_research()
+        QTest.qWait(50)
+        bar = w.discussion_space.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertNotIn("0", w.turn_rows)
+        self.assertIs(w.turn_layout.itemAt(len(w.turn_rows) - 1).widget(), w.turn_rows["15"][0])
+
+    def test_prepending_history_keeps_a_manual_reading_position(self):
+        w = self.w
+        for i in range(5):
+            self.space["runs"].append(dict(id=str(i), question=f"问题 {i}", answer="内容\n\n" * 40,
+                                           status="已完成", workflow={}, sources=[], trace=[], evidence=[]))
+        w.switch_space()
+        QTest.qWait(70)
+        area = w.discussion_space
+        bar = area.verticalScrollBar()
+        self.assertEqual(bar.value(), bar.maximum())
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+        first = w.turn_rows["3"][0]
+        y = first.mapTo(area.viewport(), QPoint()).y()
+        QTest.qWait(60)
+        self.assertIn("2", w.turn_rows)
+        self.assertAlmostEqual(first.mapTo(area.viewport(), QPoint()).y(), y, delta=2)
+        self.assertLess(bar.value(), bar.maximum())
+
+    def test_long_research_reply_first_paint_and_history_do_not_cover_actions(self):
+        w = self.w
+        area = w.discussion_space
+        bar = area.verticalScrollBar()
+        frames = []
+
+        class Frames(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Type.Paint and "report" in w.turn_rows:
+                    _, reply, _, _, card = w.turn_rows["report"]
+                    frames.append((bar.maximum() - bar.value(), card.actions.y() - reply.geometry().bottom()))
+                return False
+
+        observer = Frames()
+        area.viewport().installEventFilter(observer)
+        for i in range(4):
+            self.space["runs"].append(dict(id=str(i), question="问题", answer="旧回复\n\n" * 15,
+                                           status="已完成", workflow={}, sources=[], trace=[], evidence=[]))
+        paragraph = "运行接口带来的工程代价，比较 `FM_Module.generate_prompt` 的设计差异【E1】。" * 6
+        self.space["runs"].append(dict(id="report", question="比较两种方案",
+                                       answer=("## 运行接口\n\n" + paragraph + "\n\n") * 12,
+                                       status="已完成", workflow={"mode": "research", "path_step": "done"},
+                                       sources=[], trace=[], evidence=[]))
+        w.switch_space()
+        QTest.qWait(100)
+        self.assertGreater(bar.maximum(), area.viewport().height())
+        self.assertTrue(frames)
+        self.assertTrue(all(distance == 0 for distance, _ in frames), frames)
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+        QTest.qWait(80)
+        self.assertIn("2", w.turn_rows)
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderToMaximum)
+        self.window.resize(1240, 800)
+        QTest.qWait(80)
+        self.assertTrue(all(gap > 0 for _, gap in frames), frames)
+
     def test_send_reveals_new_question_and_preserves_manual_scroll(self):
         from lumileaf.ui.research import DiscussionQuestion
         w = self.w
@@ -333,10 +522,12 @@ class SessionTests(WindowTestCase):
         self.assertGreaterEqual(y, 0)
         self.assertLess(y + question.height(), area.viewport().height())
         self.assertGreater(bar.value(), 0)
-        bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderSingleStepSub)
+        position = bar.value()
         w.render()
         QTest.qWait(40)
-        self.assertEqual(bar.value(), 0)
+        self.assertEqual(bar.value(), position)
+        self.assertLess(position, bar.maximum())
 
     def test_composer_toggles_are_independent_and_force_skips_classification(self):
         w = self.w
@@ -394,8 +585,12 @@ class SessionTests(WindowTestCase):
             dialog.findChild(QPlainTextEdit).setPlainText(dialog.windowTitle() + "信息" * 900 + "末尾")
             return 1
         with patch.object(QDialog, "exec", write_memory):
-            for name in ("会话记忆", "课题记忆", "个人偏好"):
+            for name in ("会话记忆", "课题记忆"):
                 w.edit_memory(name)
+        w.memory.click()
+        w.personal_memory.editor.setPlainText("个人偏好" + "信息" * 900 + "末尾")
+        w.personal_memory.save.click()
+        w.personal_memory.back.click()
         self.create("新方向")
         self.assertEqual(w.space_list.currentItem().parent().childCount(), 2)
         self.assertEqual(w.sources.count(), 1)
@@ -432,6 +627,8 @@ class SessionTests(WindowTestCase):
         first = self.submit("如何实现 ACE", lambda *a, **kw: "@ACT " + json.dumps(prompt))
         card = w.turn_rows[first["id"]][-1]
         choices = card.clarification
+        reply = w.turn_rows[first["id"]][1]
+        self.assertLess(card.layout().indexOf(reply), card.layout().indexOf(choices))
         self.assertEqual(len(choices.rows), 3)
         self.assertFalse(choices.send.isEnabled())
         self.assertLess(choices.rows[-1][0].geometry().bottom(), choices.entry.y())
@@ -536,6 +733,244 @@ class SessionTests(WindowTestCase):
         self.assertEqual(w.store.load()[0]["runs"][0]["trace_models"], run["trace_models"])
         self.create("另一个会话")
         self.assertEqual(w.tabs.indexOf(pane), -1)
+
+    def test_skill_picker_tracks_caret_filters_and_selects_without_sending(self):
+        w = self.w
+        editor, picker = w.composer, w.skill_picker
+        editor.setFocus()
+        self.app.processEvents()
+        editor.insertPlainText("联系 user@example.com")
+        self.assertFalse(picker.isVisible())
+        editor.clear()
+        editor.insertPlainText("🌿 帮我用@")
+        self.app.processEvents()
+        self.assertTrue(picker.isVisible())
+        self.assertTrue(editor.hasFocus())
+        self.assertGreater(picker.list.count(), 1)
+        caret = editor.viewport().mapTo(w, editor.cursorRect().topLeft())
+        self.assertEqual(picker.x(), caret.x())
+        self.assertLess(picker.geometry().bottom(), caret.y())
+        self.assertTrue(w.rect().contains(picker.geometry()))
+        QTest.keyClick(editor, Qt.Key.Key_Down)
+        self.assertEqual(picker.list.currentRow(), 1)
+        QTest.keyClick(editor, Qt.Key.Key_Up)
+        self.assertEqual(picker.list.currentRow(), 0)
+        editor.insertPlainText("游戏")
+        self.assertEqual(picker.list.currentItem().text(), "Game Studies")
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        self.assertFalse(picker.isVisible())
+        self.assertEqual(editor.toPlainText(), "🌿 帮我用@Game Studies ")
+        self.assertEqual(len(editor.extraSelections()), 1)
+        editor.insertPlainText("@computer_science")
+        self.assertTrue(picker.isVisible())
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
+        editor.insertPlainText("分析算法")
+        self.assertEqual(picker.extract(editor.toPlainText()), ("🌿 帮我用分析算法", ["game", "computer_science"]))
+        self.assertEqual(self.space["runs"], [])
+        self.assertIsNone(w.active)
+
+    def test_skill_picker_mouse_middle_escape_and_no_match(self):
+        editor, picker = self.w.composer, self.w.skill_picker
+        editor.setFocus()
+        self.app.processEvents()
+        editor.setPlainText("分析架构")
+        editor.insertPlainText("@arch")
+        self.app.processEvents()
+        item = picker.list.currentItem()
+        self.assertEqual(item.text(), "Architecture")
+        QTest.mouseClick(picker.list.viewport(), Qt.MouseButton.LeftButton,
+                         pos=picker.list.visualItemRect(item).center())
+        self.assertEqual(editor.toPlainText(), "@Architecture 分析架构")
+        self.assertTrue(editor.hasFocus())
+        editor.insertPlainText("@")
+        QTest.keyClick(editor, Qt.Key.Key_Escape)
+        self.assertFalse(picker.isVisible())
+        editor.insertPlainText("zzzznomatch")
+        self.assertTrue(picker.empty.isVisible())
+        self.assertEqual(picker.list.count(), 0)
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        self.assertIsNone(self.w.active)
+        self.assertFalse(picker.isVisible())
+
+    def test_skill_picker_isolated_drafts_and_removal(self):
+        w = self.w
+        editor, picker = w.composer, w.skill_picker
+        editor.setFocus()
+        self.app.processEvents()
+        editor.insertPlainText("解释一下＠game")
+        self.assertTrue(picker.isVisible())
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
+        self.assertEqual(editor.toPlainText(), "解释一下@Game Studies ")
+        self.create("其他会话")
+        self.assertEqual(picker.bindings, {})
+        self.assertFalse(picker.isVisible())
+        w.space_list.setCurrentItem(w.space_list.currentItem().parent().child(0))
+        self.assertEqual(picker.extract(editor.toPlainText()), ("解释一下", ["game"]))
+        editor.setFocus()
+        editor.moveCursor(editor.textCursor().MoveOperation.End)
+        QTest.keyClick(editor, Qt.Key.Key_Backspace)
+        self.assertEqual(editor.toPlainText(), "解释一下")
+        self.assertEqual(picker.extract(editor.toPlainText()), ("解释一下", []))
+        self.assertEqual(editor.extraSelections(), [])
+
+    def test_skill_picker_respects_turn_and_rechecks_permissions_before_sending(self):
+        self.window.toggle_skills()
+        self.window.toggle_research()
+        w = self.w
+        editor, picker = w.composer, w.skill_picker
+        editor.setFocus()
+        self.app.processEvents()
+        target = self.space["id"], self.space["session_id"]
+        self.window.skill_library.turns[target] = {"game": {"enabled": False}}
+        editor.insertPlainText("@")
+        self.assertNotIn("Game Studies", [picker.list.item(i).text() for i in range(picker.list.count())])
+        editor.insertPlainText("computer science")
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
+        editor.insertPlainText("分析算法")
+        self.space["research_policy"] = {"skills": []}
+        w.start()
+        self.assertEqual(self.space["runs"], [])
+        self.assertIn("不可用", self.window.statusBar().currentMessage())
+        self.assertEqual(editor.toPlainText(), "@Computer Science 分析算法")
+        self.assertIsNone(w.active)
+
+    def test_main_chat_uses_selected_imported_skill_in_model_fallback(self):
+        from lumileaf.research_agent import capabilities, codex_skills
+        from tests.test_codex_skills import write_skill
+
+        root = self.library.root
+        folder = write_skill(root / "methods", "check-results")
+        key = codex_skills.identifier(folder)
+        data = capabilities.load_profiles(root)
+        data["codex_skills"] = str(folder.parent)
+        data["layers"]["global"] = {key: {"enabled": True}}
+        capabilities.save_profiles(root, data)
+        self.space["sources"].clear()
+        w = self.w
+        w.composer.setFocus()
+        self.app.processEvents()
+        w.composer.insertPlainText("@check-res")
+        QTest.keyClick(w.composer, Qt.Key.Key_Return)
+        w.composer.insertPlainText("怎么设计对照实验？")
+        calls = []
+
+        def model(config, key, messages, on_chunk, cancel, **kwargs):
+            calls.append(messages)
+            on_chunk("按基线比较")
+            return "按基线比较"
+
+        run = self.run_action(w.start, model)
+        self.assertEqual(run["status"], "已完成")
+        self.assertEqual(run["requested_skills"], [key])
+        self.assertEqual(run["question"], "怎么设计对照实验？")
+        self.assertEqual(run["mention_text"], "@check-results 怎么设计对照实验？")
+        self.assertIn("逐项核对基线差异", calls[0][0]["content"])
+        self.assertIn("当前模型", run["answer"])
+        self.assertEqual(w.skill_picker.bindings, {})
+        self.assertEqual(self.w.store.load()[0]["runs"][-1]["requested_skills"], [key])
+
+    def test_skill_choice_outranks_automatic_routing_in_research(self):
+        from tests.test_research_restart import actor
+        w = self.w
+        self.space["sources"][0].update(title="Alpha", text="Alpha 增量更新。")
+        w.research_mode.setChecked(True)
+        w.composer.setFocus()
+        self.app.processEvents()
+        w.composer.insertPlainText("@game")
+        QTest.keyClick(w.composer, Qt.Key.Key_Return)
+        w.composer.insertPlainText("如何实现 Alpha？")
+        run = self.run_action(w.start, actor([]))
+        self.assertEqual(run["status"], "已完成", run["trace"][-4:])
+        self.assertEqual(run["workflow"]["domain_skills"], ["game"])
+        self.assertEqual(run["workflow"]["abilities"]["skills"], ["game"])
+        self.assertEqual(run["question"], "如何实现 Alpha？")
+        self.assertTrue(any("加载领域 Skill · game" in message for _, message in run["trace"]))
+        retry = self.submit("从独立审查重新执行", actor([]))
+        self.assertEqual(retry["requested_skills"], ["game"])
+        self.assertEqual(retry["status"], "已完成", retry["trace"][-4:])
+
+    def test_main_chat_restarts_from_audit_and_keeps_previous_trace(self):
+        from tests.test_research_restart import actor
+        w = self.w
+        calls = []
+        self.space["sources"][0].update(title="Alpha", text="Alpha 增量更新。")
+        w.research_mode.setChecked(True)
+        w.deep_search.setChecked(False)
+        first = self.submit("如何实现 Alpha？", actor(calls))
+        self.assertEqual(first["status"], "已完成", (first["answer"], calls))
+        first_events = list(first["trace"])
+        index = next(iter(first["trace_models"]))
+        calls.clear()
+        second = self.submit("从独立审查重新执行", actor(calls))
+        self.assertEqual(second["status"], "已完成", second["trace"][-4:])
+        self.assertEqual(second["parent"], first["id"])
+        self.assertEqual([c for c in calls if c != "layout"], ["audit"])
+        self.assertEqual(w.composer.toPlainText(), "")
+        self.assertEqual(second["trace"][:len(first_events)], first_events)
+        self.assertTrue(second["trace"][len(first_events)][1].startswith("节点重跑"))
+        self.assertEqual(w.trace_models(second)[index], first["trace_models"][index])
+        self.assertEqual(first["trace"], first_events)
+        calls.clear()
+        third = self.submit("重新生成报告", actor(calls))
+        self.assertEqual(third["status"], "已完成", third["trace"][-4:])
+        self.assertEqual([c for c in calls if c != "layout"], ["draft", "audit"])
+        self.assertEqual(third["trace"][:len(second["trace"])], second["trace"])
+        self.assertEqual(w.trace_models(third)[index], first["trace_models"][index])
+        self.assertEqual(third["question"], first["question"])
+        self.assertEqual(third["restart"]["command"], "重新生成报告")
+
+    def test_active_restart_waits_for_stop_and_keeps_new_events_separate(self):
+        from lumileaf.research_agent.operations import RunLimit
+        from tests.test_research_restart import actor
+        calls = []
+        w = self.w
+        self.space["sources"][0].update(title="Alpha", text="Alpha 增量更新。")
+        w.research_mode.setChecked(True)
+        w.deep_search.setChecked(False)
+        first = self.submit("如何实现 Alpha？", actor(calls))
+        first.update(status="运行中", answer="")
+        first["workflow"].pop("publication")
+        first["workflow"].update(phase="审查", path_step="audit")
+        limit = RunLimit()
+        w.active = (self.space, first, limit)
+        w.composer.setPlainText("从独立审查重新执行")
+        w.composer.submitRequested.emit()
+        self.assertTrue(limit.stop.is_set())
+        self.assertEqual(len(self.space["runs"]), 1)
+        calls.clear()
+        second = self.run_action(lambda: w.on_event("done", ("已停止", "")), actor(calls))
+        self.assertEqual(second["parent"], first["id"])
+        self.assertEqual(first["status"], "已停止")
+        self.assertEqual(second["status"], "已完成")
+        self.assertEqual(second["trace"][:len(first["trace"])], first["trace"])
+        self.assertEqual([c for c in calls if c != "layout"], ["audit"])
+
+    def test_main_chat_discloses_empty_library_model_answer(self):
+        from tests.test_research_restart import actor
+        self.space["sources"].clear()
+        self.w.research_mode.setChecked(True)
+        self.w.deep_search.setChecked(False)
+        calls = []
+        run = self.submit("解释一下 Alpha。", actor(calls))
+        self.assertEqual(calls, ["model"])
+        self.assertEqual(run["status"], "已完成")
+        self.assertFalse(self.w.is_research(run))
+        self.assertIn("当前模型", run["answer"])
+        self.assertIn("根据通用知识解释", run["answer"])
+
+    def test_lookup_miss_discloses_model_answer_in_saved_chat(self):
+        from tests.test_research_restart import actor
+        self.w.research_mode.setChecked(False)
+        self.w.deep_search.setChecked(False)
+        calls = []
+        run = self.submit("Alpha 怎么更新？", actor(calls))
+        self.assertEqual(run["status"], "已完成")
+        self.assertIn("未在指定知识库资料中找到", run["answer"])
+        self.assertEqual(calls.count("model"), 1)
+        saved = self.w.store.load()[0]["runs"][-1]
+        self.assertTrue(saved["workflow"]["model_fallback"])
+        self.assertFalse(self.w.is_research(saved))
+        self.assertNotIn("publication", saved["workflow"])
 
     def test_research_stream_via_sse_to_reviewed_report(self):
         """Exercise Qt worker, real graph, local retrieval, SSE decoder and publication."""

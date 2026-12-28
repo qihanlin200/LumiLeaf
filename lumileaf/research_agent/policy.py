@@ -16,32 +16,50 @@ REPORT_TOOLS = ("local.mer", "local.visual_explainer", "local.quarto")
 LOCAL_TOOLS = {"local.pdf", "local.table", "local.stat", "local.chart", "local.check",
                "local.html", "local.match", "local.bib", *REPORT_TOOLS}
 DEFAULTS = {"parallelism": 3, "max_searches": 8, "max_supplements": 2,
-            "max_revisions": 1, "max_model_calls": 36}
-MINIMUM = {"parallelism": 1, "max_model_calls": 0}
+            "max_revisions": 1, "max_model_calls": 36, "max_seconds": 1800, "max_tasks": None,
+            "max_download_bytes": 6_000_000, "max_web_reads": 10, "max_academic_results": 16, "max_academic_reads": 2}
+MINIMUM = {"parallelism": 1, "max_seconds": 1, "max_tasks": 1}
 
 
-def read_policy(root, project):
+def _policy_layers(root, project):
     path = Path(root) / "research-policy.json"
     if not path.exists():
-        return {}
+        return ()
     data = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(data, dict) or set(data) - {"global", "projects"}
             or not isinstance(data.get("projects", {}), dict)):
         raise ValueError("研究权限文件必须包含全局或课题设置")
-    return resolve(data.get("global", {}), data.get("projects", {}).get(project, {}))
+    layers = data.get("global", {}), data.get("projects", {}).get(project, {})
+    if any(not isinstance(layer, dict) for layer in layers):
+        raise ValueError("研究设置格式错误")
+    return layers
+
+
+def read_policy(root, project):
+    layers = _policy_layers(root, project)
+    return resolve(*layers) if layers else {}
+
+
+def configured_limits(root, project, space_policy):
+    """Distinguish explicit ceilings from defaults when offering an extension."""
+    return set(space_policy).union(*_policy_layers(root, project))
 
 
 def resolve(*layers):
     """Omission means inheritance. Empty allowlists are binding."""
     policy = dict(DEFAULTS, tools=sorted(TOOLS))
-    for layer in layers:
+    for index, layer in enumerate(layers):
         if not isinstance(layer, dict):
             raise ValueError("研究设置格式错误")
         for key, value in layer.items():
+            if key == "max_tasks" and value is None:
+                continue
             if key in DEFAULTS:
                 if type(value) is not int or value < MINIMUM.get(key, 0):
                     raise ValueError(f"无效的研究上限 {key}")
-                policy[key] = min(value, policy[key])
+                # An explicit global budget may replace the defaults. A project,
+                # resumed run or single-turn override may only narrow that budget.
+                policy[key] = value if policy[key] is None or (index == 0 and key != "max_revisions") else min(value, policy[key])
             elif key in ("tools", "skills", "sources", "local_tools", "get_tools"):
                 if not isinstance(value, list) or any(not isinstance(v, str) or not v for v in value):
                     raise ValueError(f"无效的权限清单 {key}")
@@ -93,16 +111,23 @@ class Allowance:
         self.counts = {k: previous.get(k, 0) for k in ("searches", "model_calls")}
         self.lock = Lock()
         self.pending = {}
+        self.channels = {}
 
     def snapshot(self):
         with self.lock:
             return dict(self.counts)
 
-    def charge(self, name, reserve=0):
+    def channel_usage(self):
+        with self.lock:
+            return dict(self.channels)
+
+    def charge(self, name, reserve=0, *, channel=None):
         with self.lock:
             if self.counts[name] + reserve >= self.policy["max_" + name]:
                 raise Exhausted("模型调用已达上限" if name == "model_calls" else "外部查询已达上限")
             self.counts[name] += 1
+            if channel:
+                self.channels[channel] = self.channels.get(channel, 0) + 1
 
     def search(self, query, channels, action):
         # Only share a retrieval within the same run and exact tool scope.

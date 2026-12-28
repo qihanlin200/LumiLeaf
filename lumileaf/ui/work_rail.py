@@ -175,6 +175,31 @@ def draw_symbol(painter, symbol, color, *, active=False):
         bubble.closeSubpath()
         painter.drawPath(bubble)
         painter.drawLine(7, 8, 19, 8); painter.drawLine(7, 13, 16, 13)
+    elif symbol == "layers":
+        path = QPainterPath(QPointF(2, 8))
+        for pt in ((13, 2), (24, 8), (13, 14), (2, 8)):
+            path.lineTo(*pt)
+        for y in (13, 18):
+            path.moveTo(2, y)
+            path.lineTo(13, y+6)
+            path.lineTo(24, y)
+        painter.drawPath(path)
+    elif symbol == "idea":
+        path = QPainterPath(QPointF(10, 18))
+        path.cubicTo(10, 14, 5, 14, 5, 9)
+        path.cubicTo(5, -1, 21, -1, 21, 9)
+        path.cubicTo(21, 14, 16, 14, 16, 18)
+        path.closeSubpath()
+        painter.drawPath(path)
+        painter.drawLine(11, 22, 15, 22)
+        painter.drawLine(13, 18, 13, 12)
+        painter.drawLine(10, 9, 13, 12)
+        painter.drawLine(13, 12, 16, 9)
+    elif symbol == "filter":
+        for x, y in ((9, 8), (17, 18)):
+            painter.drawLine(3, y, x-2, y)
+            painter.drawLine(x+2, y, 23, y)
+            painter.drawEllipse(QPointF(x, y), 2.5, 2.5)
     elif symbol == 'matrix':
         painter.drawRoundedRect(QRectF(3, 3, 20, 20), 3, 3)
         painter.drawLine(3, 10, 23, 10)

@@ -56,6 +56,17 @@ class CodexSkillTests(unittest.TestCase):
         (self.root / "research-policy.json").write_text('{"global":{"skills":[]}}')
         self.assertEqual(enabled_skills(self.root), {})
 
+    def test_reading_budget_includes_skill_boundaries(self):
+        self.layer[self.key] = {"enabled": True}
+        cap.save_profiles(self.root, self.config)
+        write_skill(self.directory, "compare-results", "核对基线差异\n\n" + "正文" * 900)
+        prompt = reading_prompt(self.root, self.key, "基线", budget=900)
+        self.assertIn("核对基线差异", prompt)
+        self.assertIn("</skill>", prompt)
+        self.assertLessEqual(len(prompt.encode()), 900)
+        with self.assertRaises(ValueError):
+            reading_prompt(self.root, self.key, "基线", budget=10)
+
     def test_mentions_are_exact_and_respect_the_allowlist(self):
         methods = cap.connected_skills(self.config)
         for question in ("用$compare-results评估论文", "用 $compare-results。"):

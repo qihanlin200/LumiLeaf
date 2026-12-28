@@ -440,6 +440,30 @@ class FollowupColumnTests(WindowTestCase):
         answers = self.library.get(self.paper['id'])['messages'][1::2]
         self.assertEqual([m['assistant_name'] for m in answers], ['蛤蟆丸', '无情的阅读机器'])
 
+    def test_history_switch_scrolls_to_latest_answer_after_reading_earlier_messages(self):
+        from PySide6.QtTest import QTest
+        from lumileaf.services.sessions import ensure_sessions
+
+        w = self.window
+        w.show()
+        original = ensure_sessions(w.paper)["id"]
+        for i in range(2):
+            if i:
+                w.new_session()
+            ensure_sessions(w.paper)["messages"].extend([
+                {"role": "user", "content": f"问题 {i}"},
+                {"role": "assistant", "content": f"长回复 {i}\n\n" * 60},
+            ])
+            w.render_chat()
+        QTest.qWait(50)
+        bar = w.chat.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        bar.setValue(0)
+        w.switch_session(original)
+        QTest.qWait(60)
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+
     def test_sessions_preserve_history_and_isolate_context(self):
         from lumileaf.services.sessions import ensure_sessions
         paper = self.window.paper

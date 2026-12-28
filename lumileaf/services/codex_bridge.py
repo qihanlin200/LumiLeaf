@@ -1,4 +1,4 @@
-"""Install one managed Codex skill without changing Codex configuration."""
+"""Manage LumiLeaf SKILL.md files. Omitted directories retain the Codex CLI default."""
 from hashlib import sha256
 import os
 import re
@@ -9,10 +9,11 @@ import sys
 from lumileaf.research_agent.storage import atomic_write
 
 
-def skill_path():
-    home = os.environ.get("CODEX_HOME")
-    directory = Path(home).expanduser() if home else Path.home() / ".codex"
-    return directory / "skills" / "lumileaf" / "SKILL.md"
+def skill_path(directory=None):
+    if directory is None:
+        home = os.environ.get("CODEX_HOME")
+        directory = (Path(home).expanduser() if home else Path.home() / ".codex") / "skills"
+    return Path(directory) / "lumileaf" / "SKILL.md"
 
 
 def command():
@@ -33,9 +34,10 @@ def document():
     return text.replace("@DIGEST@", sha256(text.encode()).hexdigest(), 1)
 
 
-def status():
-    path = skill_path()
-    if path.is_symlink() or path.parent.is_symlink():
+def status(directory=None):
+    path = skill_path(directory)
+    if (path.is_symlink() or path.parent.is_symlink()
+            or (path.parent.exists() and not path.parent.is_dir())):
         return "conflict"
     if not path.exists():
         return "absent"
@@ -55,9 +57,9 @@ def status():
     return "conflict"
 
 
-def install():
-    path = skill_path()
-    state = status()
+def install(directory=None):
+    path = skill_path(directory)
+    state = status(directory)
     if state == "conflict":
         raise ValueError("已有同名技能或本地修改，已保留原文件。")
     if state == "absent":
@@ -69,10 +71,10 @@ def install():
     return path
 
 
-def uninstall():
-    if status() != "installed":
+def uninstall(directory=None):
+    if status(directory) not in ("installed", "outdated"):
         raise ValueError("当前技能与安装版本不一致，已保留原文件。")
-    path = skill_path()
+    path = skill_path(directory)
     path.unlink()
     try:
         path.parent.rmdir()

@@ -8,7 +8,7 @@ from lumileaf.services.lazy import keyring
 from lumileaf.services.library import Library
 from lumileaf.services.network import complete
 from lumileaf.services.analysis import run_analysis
-from lumileaf.services.profiles import active_profile, normalize_profiles
+from lumileaf.services.profiles import SEARCH_ENGINES, active_profile, normalize_profiles
 from lumileaf.services.themes import get_theme
 from lumileaf.logger import get_logger
 from lumileaf.ui.reading_home import ContentButton
@@ -40,7 +40,6 @@ class Window(
         saved_config = self.library.config()
         self.profile_config = normalize_profiles(saved_config)
         self.profile_config["theme"] = get_theme(saved_config.get("theme")).identifier
-        from lumileaf.research_agent.search import SEARCH_ENGINES
         engine = saved_config.get("brightdata_engine", "bing")
         self.profile_config["brightdata_engine"] = engine if engine in SEARCH_ENGINES else "bing"
         self.profile_config["font_family"] = valid_font(saved_config.get("font_family"))
@@ -134,7 +133,8 @@ class Window(
         self.skills_rail_button.set_active(current is self.skill_library)
         self.settings_rail_button.set_active(current is self.settings_page)
         if current is self.splitter:
-            self.refresh_reading_skills()
+            if self.reading_panes:
+                self.refresh_reading_skills()
             self.sync_library_rail()
         else:
             self.library_rail_button.set_active(False)
@@ -158,8 +158,9 @@ class Window(
                 self.research_workspace.pdf_downloader.shutdown()
         if self.skill_library and self.skill_library.openalex_attempt:
             self.skill_library.openalex_attempt.cancel.set()
-        self.dock_pdf(restore_mode=False)
-        self.save_notes(); self.position_timer.stop()
-        self.view.clear_document()
+        if self.reading_panes:
+            self.dock_pdf(restore_mode=False)
+            self.save_notes(); self.position_timer.stop()
+            self.view.clear_document()
         if self.doc: self.doc.close(); self.doc = None
         event.accept()

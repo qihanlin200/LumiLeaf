@@ -281,12 +281,44 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertTrue(any("未复审" in s["title"] and s["area"] == "answer" for s in sections))
         self.assertNotIn("已核实结论", str(sections))
 
+    def test_six_edits_recover_only_one_failed_block_then_deliver_without_rereview(self):
+        targets = [1, 15, 23, 37, 38, 39]
+        self.verdicts = [dict(verdict="REWORK", issues=[
+            dict(block=n, goal=1, reason="参数与原文不符", severity="critical") for n in targets])]
+        original = [f"原段落 {n}【E1】" for n in range(1, 40)]
+        first = [dict(block=f"B{n}", text=f"已更正 {n}【E1】" if n != 38 else original[n-1])
+                 for n in reversed(targets)]
+        second = [dict(block="B38", text="已更正 38【E1】"),
+                  dict(block="B37", text="越权覆盖【E1】")]
+        self.drafts = ["\n\n".join(original), json.dumps(dict(patches=first)), json.dumps(dict(patches=second))]
+        status, answer = self.execute()
+        self.assertEqual(status, "已完成")
+        expected = [f"已更正 {n}【E1】" if n in targets else b for n, b in enumerate(original, 1)]
+        self.assertEqual(answer, "\n\n".join(expected))
+        edit, rescue = [json.loads(u) for s, u in self.calls if "局部修订" in s]
+        self.assertEqual(edit["editable"], [f"B{n}" for n in targets])
+        self.assertEqual(rescue["editable"], ["B38"])
+        self.assertEqual(rescue["form"], dict(patches=[dict(block="B38", text="")]))
+        self.assertEqual(rescue["errors"], dict(B38="段落未修改"))
+        self.assertEqual([i["block"] for i in rescue["issues"]], [38])
+        self.assertEqual(rescue["blocks"]["B37"], expected[36])
+        state = self.run["workflow"]
+        self.assertEqual(len(self.audits), 1)
+        receipt, = state["revision_history"]
+        self.assertEqual(receipt["blocks"], targets)
+        self.assertEqual(receipt["rescue"], [38])
+        self.assertEqual(state["publication"]["verdict"], "REVISED")
+        self.assertEqual(state["revision_count"], 1)
+        self.assertTrue(any(k == "trace" and "定向补救" in v for k, v in self.events))
+
     def test_reject_edit_outside_review_scope(self):
         self.verdicts = [dict(verdict="REWORK", issues=[dict(block=1, goal=1, reason="数字错误")])]
-        self.drafts.append(json.dumps(dict(patches=[dict(block=2, text="越界【E1】")])))
+        self.drafts.extend([json.dumps(dict(patches=[dict(block=2, text="越界【E1】")]))] * 2)
         status, answer = self.execute()
         self.assertEqual(status, "未发布")
         self.assertIn("保留原稿", answer)
+        self.assertEqual(len([s for s, _ in self.calls if "局部修订" in s]), 2)
+        self.assertEqual(len(self.audits), 1)
         self.assertEqual(self.run["workflow"]["draft_blocks"], ["原理【E1】", "接入【E1】"])
 
     def test_limited_only_approved_text_reaches_maps(self):

@@ -1,11 +1,12 @@
 """Validated planning, ownership and bounded follow-up for the research coordinator."""
 import re
 
-from .dependencies import dependencies, affected_tasks, task_layers
+from .dependencies import dependencies, affected_tasks, task_label, task_layers
 from .delivery import citation_only, design_only, example_only, paper_only, purpose, source_constraint
 from .inquiry import clean, open_questions
 from .catalog import catalog_window, document_ids
 from .paper_reading import reading_requests
+from .policy import DEFAULTS
 from .storage import content_id
 
 
@@ -15,10 +16,12 @@ def record(state, action, reason, **fields):
                           action=action, reason=reason, **fields))
 
 
-def valid_plan(plan, sources, maximum, *, question=""):
-    visible = {str(i) for i, _ in catalog_window(sources, question)}
+def valid_plan(plan, sources, maximum, *, question="", window=None):
+    if window is None:
+        window = catalog_window(sources, question)
+    visible = {str(i) for i, _ in window}
     entries = plan.get("tasks")
-    if not isinstance(entries, list) or not 1 <= len(entries) <= maximum:
+    if not isinstance(entries, list) or not entries or (maximum is not None and len(entries) > maximum):
         return False
     for i, item in enumerate(entries):
         if not isinstance(item, dict) or not all(
@@ -38,7 +41,7 @@ def valid_plan(plan, sources, maximum, *, question=""):
     goals = plan.get("goals")
     if goals is None:
         return True  # A single goal is also valid for small tasks and restored plans.
-    if not isinstance(goals, list) or not 1 <= len(goals) <= 8 or not all(
+    if not isinstance(goals, list) or not goals or not all(
             isinstance(g, dict) and all(isinstance(g.get(k), str) and g[k].strip()
                                         for k in ("text", "verify")) for g in goals):
         return False
@@ -91,7 +94,7 @@ def contract(run, state, plan):
     for i, task in enumerate(tasks):
         task.setdefault("node_id", f"task-{i+1}")
         task.setdefault("attempt", 0)
-        task.setdefault("owner", "主 Agent" if len(tasks) == 1 else f"{task.get('role', '研究')} {chr(65+i)}")
+        task.setdefault("owner", "主 Agent" if len(tasks) == 1 else f"{task.get('role', '研究')} {task_label(i + 1)}")
         task["inputs"] = [f"task-{j+1}" for j in graph[i]]
     record(state, "resume" if run.get("parent") else "plan",
            "按明确的前置输入分配调查" if len(tasks)>1 else "单个问题由主 Agent 自行处理",
@@ -152,18 +155,26 @@ def decision_delta(previous, current):
                          if previous.get(key) != current[key]])
 
 
+def delivery_calls(limit):
+    return 1 + getattr(limit, "audit_batches", 1)
+
+
 def fits(limit, calls):
     return remaining_calls(limit) >= calls and (not hasattr(limit, "time_for") or limit.time_for(calls))
 
 
 def supplement_budget(state, run):
-    cap = min(run.get("workflow_profile", {}).get("max_supplements", 1),
-              run.get("policy", {}).get("max_supplements", 2))
-    return max(0, cap - state.get("supplement_count", 0))
+    ceiling = run.get("policy", {}).get("max_supplements", DEFAULTS["max_supplements"])
+    cap = min(run.get("workflow_profile", {}).get("max_supplements", ceiling), ceiling)
+    # supplement_count remains the combined count for historical activity displays.
+    used = max(0, state.get("supplement_count", 0) - state.get("source_read_count", 0))
+    return max(0, cap - used)
 
 
 def can_branch(tasks, run):
-    return (len(tasks) < run.get("workflow_profile", {}).get("max_tasks", 5)
+    maximum = run.get("policy", {}).get("max_tasks", DEFAULTS["max_tasks"])
+    maximum = run.get("workflow_profile", {}).get("max_tasks", maximum)
+    return ((maximum is None or len(tasks) < maximum)
             and all("depends_on" in t for t in tasks))
 
 
@@ -206,7 +217,7 @@ def advance(state, result, emit, limit):
         batch = pending_batch(state)
         if not batch:
             return False
-    if not fits(limit, sum(not state["tasks"][i].get("collect_only") for i in batch) + 3):
+    if not fits(limit, sum(not state["tasks"][i].get("collect_only") for i in batch) + 1 + delivery_calls(limit)):
         state["stop_reason"] = "余量不足以执行下一批并完成决策、成文与终审"
         return False
     change = result.get("redirect")
@@ -228,7 +239,7 @@ def advance(state, result, emit, limit):
     return True
 
 
-def followup(state, run, result, target, gap, query, emit, *, sources=(), limit=None, request=None):
+def followup(state, run, result, target, gap, query, emit, *, sources=(), limit=None, request=None, window=None):
     """Choose one bounded action. A claim audit alone cannot close a question."""
     tasks = state["tasks"]
     reviews = state.get("reviews") or [{}]
@@ -280,10 +291,20 @@ def followup(state, run, result, target, gap, query, emit, *, sources=(), limit=
     if action == "broaden":
         docs = result.get("documents")
         if isinstance(docs, list) and docs:
-            ids = document_ids(docs, sources, question=run["question"])
+            ids = document_ids(docs, sources, question=run["question"], window=window)
         if not ids or len(ids) != len(docs) or request:
             return end("横向调查未指定有效的授权资料", allow_pending=True)
-    branch = (action in ("broaden", "counterexample") and not request and target
+    domains = run.get("domain_limits", {})
+    domain = tasks[target-1].get("domain") if target else None
+    if not domain and len(domains) > 1 and any("max_supplements" in s for s in domains.values()):
+        return end("请指定补查所属任务", allow_pending=True)
+    settings = domains.get(domain, {})
+    used = state.get("domain_supplements", {}).get(domain, 0)
+    if "max_supplements" in settings and used >= settings["max_supplements"]:
+        return end("所属领域已达补查上限", allow_pending=True)
+    full = ("max_tasks" in settings and
+            sum(t.get("domain") == domain for t in tasks) >= settings["max_tasks"])
+    branch = (not full and action in ("broaden", "counterexample") and not request and target
               and tasks[target-1].get("status") == "已完成"
               and can_branch(tasks, run))
     if action == "broaden" and not branch:
@@ -305,20 +326,22 @@ def followup(state, run, result, target, gap, query, emit, *, sources=(), limit=
         return end("阻止重复调查", allow_pending=True)
     if state.get("no_gain", 0) >= 2:
         return end("连续调查无新增", allow_pending=True)
-    if not fits(limit, costs + 3):
+    if not fits(limit, costs + 1 + delivery_calls(limit)):
         return end("保留成文与终审额度，停止补查", allow_pending=True)
     attempts.append(key)
     emit("trace", "下一步 · " + (reason or query))
     if branch:
+        if domain:
+            state.setdefault("domain_supplements", {})[domain] = used + 1
         n = len(tasks)+1
         task = tasks[target-1]
         horizontal = action == "broaden"
         label = "横向对照" if horizontal else "核对反例"
-        tasks.append(dict(title=label + " · " + task["title"][:48],
+        tasks.append(dict(domain=domain, title=label + " · " + task["title"][:48],
                           role="资料研究" if horizontal else "反例检索", question=gap or query,
                           query=query, depends_on=[] if horizontal else [target],
                           web=False, collect_only=collect_only, documents=ids or task.get("documents", []),
-                          goals=list(task["goals"]), node_id=f"task-{n}", owner=f"{label} {chr(64+n)}",
+                          goals=list(task["goals"]), node_id=f"task-{n}", owner=f"{label} {task_label(n)}",
                           inputs=[] if horizontal else [task["node_id"]], attempt=0,
                           status="待执行", refs=[], answer=""))
         state["plan_version"] += 1
@@ -328,9 +351,9 @@ def followup(state, run, result, target, gap, query, emit, *, sources=(), limit=
         review["spawned"] = n
         state["path_step"] = "tasks"
         record(state, "delegate", reason, target=target, node=n, direction=action, documents=ids)
-        emit("trace", f"调整计划 · 新增{label} {chr(64+n)}")
+        emit("trace", f"调整计划 · 新增{label} {task_label(n)}")
         return "subtask"
-    state.update(followup_query=query, followup_target=target,
+    state.update(followup_query=query, followup_target=target, followup_domain=domain,
                  followup_local=action in ("deepen", "counterexample"))
     if request:
         state["followup_read"] = request

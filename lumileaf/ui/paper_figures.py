@@ -1,7 +1,7 @@
 """Find cited PDF figures and render trusted page excerpts for analysis reports."""
 import re
 
-import fitz
+from lumileaf.services.lazy import fitz
 from PySide6.QtGui import QImage
 
 

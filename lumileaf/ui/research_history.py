@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
+from lumileaf.research_agent.report_format import report_title
 from .research_overview import WrappedOverviewLabel
 
 
@@ -51,10 +52,11 @@ class ResearchHistory(QScrollArea):
         for index, run in enumerate(runs):
             if not eligible(run):
                 continue
-            events = run.get("trace") or []
+            events = (run.get("trace") or [])[run.get("restart", {}).get("offset", 0):]
             start = trace_time(events[0]) if events else None
             end = trace_time(events[-1]) if events and run["status"] != "运行中" else None
-            entries.append((index, run["id"], run["question"], run["status"], start, end))
+            title = report_title(run, runs) if self.scheme == "research-report" else run["question"]
+            entries.append((index, run["id"], title, run["status"], start, end))
         today = date.today()
         if self.snapshot == (today, entries):
             return

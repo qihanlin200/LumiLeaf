@@ -73,12 +73,17 @@ class ReviewProtocolTests(TestCase):
         self.assertEqual(fixed["resolutions"][0]["reason"], "替换理由")
         self.assertEqual(original, before)
 
-    def test_replacement_rows_apply_atomically_to_the_selected_blocks(self):
+    def test_positional_edits_require_exact_counts_and_keep_valid_independent_rows(self):
         state = dict(draft_blocks=["一", "二", "三"], contract={},
                      issue_ledger=[dict(id=f"I{i}", block=i, status="待修订") for i in (3, 1)])
         for texts in (["漏项"], ["多", "余", "项"], ["合法", "错引【E9】"], ["正确", None]):
-            before = deepcopy(state)
-            self.assertIsNone(patch_draft(state, "", {1}, Mock(return_value=json.dumps(dict(replacements=texts)))))
-            self.assertEqual(state, before)
+            attempt = deepcopy(state)
+            self.assertIsNone(patch_draft(attempt, "", {1}, Mock(return_value=json.dumps(dict(replacements=texts)))))
+            receipt, = attempt["revision_history"]
+            accepted = len(texts) == 2
+            self.assertEqual(receipt["blocks"], [1] if accepted else [])
+            self.assertEqual(attempt["draft_blocks"], [texts[0] if accepted else "一", "二", "三"])
+            self.assertEqual(set(receipt["failed"]), {"B3"} if accepted else {"B1", "B3"})
+            self.assertNotIn("approval", attempt)
         output = patch_draft(state, "", {1}, Mock(return_value='{"replacements":["甲","丙"]}'))
         self.assertEqual(output, "甲\n\n二\n\n丙")

@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from lumileaf.research_agent.operations import RunLimit
+from lumileaf.research_agent.report_format import report_title
 from lumileaf.research_agent.report_design import checked_plan, design_report, sections
 from lumileaf.research_agent.report_tools import metric_options, selected_chart
 from lumileaf.ui.research_html import visual_report
@@ -37,6 +38,30 @@ class ReportVisuals(unittest.TestCase):
         run["answer_layout"] = dict(report_design=json.loads(json.dumps(saved)))
         return run, visual_report(run), prompts[0], trace
 
+    def test_repeat_title_stays_in_session_and_ignores_later_topics(self):
+        topic = "如何实现自进化 Agent Harness？"
+        original = dict(id="a", question=topic, workflow=dict(mode="research"), session_id="one")
+        again = dict(original, id="b", question="重新研究")
+        current = dict(original, id="c", question="请再研究一次。")
+        named = dict(original, id="d", question="重新研究多智能体协作")
+        runs = [original, again, dict(original, id="other", session_id="two", question="其他会话"),
+                dict(original, id="chat", question="你好", workflow=dict(mode="chat")), current, named]
+        self.assertEqual(report_title(current, runs), topic)
+        self.assertEqual(report_title(again, runs), topic)
+        self.assertEqual(report_title(named, runs), named["question"])
+        self.assertEqual(report_title(current, runs[2:]), "研究报告")
+        self.assertEqual(current["question"], "请再研究一次。")
+
+    def test_standalone_repeat_report_uses_resolved_scope_and_escapes_title(self):
+        run = dict(question="重新研究", answer="本次回答", status="已完成", evidence=[],
+                   workflow=dict(mode="research", subject="A & B <方法比较>", goal="检查证据"))
+        html = visual_report(run)
+        for tag in ("title", "h1"):
+            self.assertIn(f"<{tag}>A &amp; B &lt;方法比较&gt;</{tag}>", html)
+        self.assertEqual(run["question"], "重新研究")
+        run["workflow"]["subject"] = "重新研究"
+        self.assertEqual(report_title(run), "检查证据")
+
     def test_steps_keep_one_number_per_list_item_and_preserve_continuations(self):
         answer = "按以下步骤操作。\n\n1. 查询。\n2. 核对。【E1】\n\n3. 发布。【E2】\n\n以上为示例。"
         run, html, _, _ = self.render(answer, dict(groups=[dict(start=1, end=4, style="steps")]))
@@ -57,8 +82,20 @@ class ReportVisuals(unittest.TestCase):
         self.assertNotIn("{.pr-item}", qmd)
         items = ['<ol class="pr-timeline"><li>节点</li></ol><p>读取</p>', '<p>写入 <code>&lt;ol&gt;</code></p>']
         html = group_content("steps", items, 50, quarto=False)
-        self.assertIn('class="pr-steps"', html)
-        self.assertEqual(html.count('class="pr-item"'), 2)
+        self.assertEqual(html, "".join(items))
+        self.assertEqual(group_content("steps", items, 50, quarto=True),
+                         group_content("prose", items, 50, quarto=True))
+
+    def test_saved_steps_do_not_number_prose_or_bullets(self):
+        answer = "## 评测条件\n\n示例选取 20 个任务。\n\n两版得分相同。\n\n- 保留原版\n- 核对日志"
+        run, html, _, _ = self.render(answer, dict(groups=[dict(start=1, end=3, style="steps")]))
+        self.assertEqual(run["answer_layout"]["report_design"]["plan"]["groups"][0]["style"], "steps")
+        self.assertIn("<p>示例选取 20 个任务。</p>", html)
+        self.assertIn("<p>两版得分相同。</p>", html)
+        self.assertIn("<ul>", html)
+        self.assertNotIn('class="pr-list-steps"', html)
+        self.assertNotIn('class="pr-steps"', html)
+        self.assertNotIn('class="pr-item"', html)
 
     def test_cross_section_excerpts_link_to_complete_cited_blocks(self):
         for kind in ("overview", "timeline", "compare", "decision"):
@@ -101,6 +138,15 @@ class ReportVisuals(unittest.TestCase):
         self.assertIn('data-kind="compare"', html)
         self.assertEqual(html.count('href="#e1"'), 2)
         self.assertEqual(html.count('href="#e2"'), 1)
+
+        run["workflow"]["revision_history"] = [dict(blocks=[1, 2], rescue=[2])]
+        reply.answer_snapshot = None
+        ResearchWorkspace.render_research_reply(workspace, run, 0, reply, Mock())
+        for rendered in (reply.setText.call_args.args[0], visual_report(run),
+                         ResearchWorkspace.markdown_report(dict(name="报告"), run)):
+            self.assertIn("定向补救", rendered)
+            self.assertIn("修改稿未复审", rendered)
+            self.assertNotIn("终审通过", rendered)
 
     def test_untrusted_items_isolated_without_rewriting_original(self):
         figs = [dict(block=1, kind="timeline", items=ROWS[::-1]),

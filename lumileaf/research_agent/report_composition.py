@@ -20,10 +20,11 @@ def _div(classes, body, depth=3):
 
 def group_content(style, items, ratio, quarto):
     """Each item is a trusted HTML fragment that contains one unmodified source block."""
-    # Number actual list items, not their introduction and containing blocks.
-    # Illustration lists have their own classes and are not part of the prose.
-    if style == "steps" and any(re.search(r'<ol(?: start="[0-9]+")?>', item) for item in items):
-        style = "list-steps"
+    # Saved plans can label arbitrary paragraphs as steps. Only source Markdown
+    # produces a plain <ol> here. Illustration lists have their own classes.
+    if style == "steps":
+        ordered = any(re.search(r'<ol(?: start="[0-9]+")?>', item) for item in items)
+        style = "list-steps" if ordered else "prose"
     cells = [_raw(item) for item in items] if quarto else items
     body = "".join(cells)
     if style == "prose":
@@ -41,7 +42,7 @@ def group_content(style, items, ratio, quarto):
     if style in ("note", "warning", "tip") and quarto:
         title = {"note": "说明", "warning": "注意", "tip": "建议"}[style]
         return _div(f".pr-{style}", _div(f'.callout-{style} title="{title}" icon="false"', body), 4)
-    if style in ("cards", "steps", "tabs"):
+    if style in ("cards", "tabs"):
         if quarto:
             body = "".join(_div(".pr-item", item) for item in cells)
         else:

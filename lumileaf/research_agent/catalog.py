@@ -4,6 +4,7 @@ import unicodedata
 
 from lumileaf.services.retrieval import query_terms, terms
 from .paper_reading import expanded
+from .context_capacity import byte_size
 
 
 _LIBRARY = r"(?:当前|现在|目前)?(?:我的|本课题的|课题的)?(?:知识库|资料库|文献库)(?:里|中|内|里面)?"
@@ -42,24 +43,50 @@ def _rank_titles(sources, question):
     return sorted(rows, key=lambda row: row[0], reverse=True)
 
 
-def catalog_window(sources, question, limit=64):
+def catalog_window(sources, question, limit=None, *, budget=None):
     """Keep original ordinals, including late titles in large authorized libraries."""
-    if len(sources) <= limit:
-        return list(enumerate(sources, 1))
-    return [(i, item) for _, i, item in _rank_titles(sources, question)[:limit]]
+    rows = list(enumerate(sources, 1))
+
+    def cost(i, item):
+        return byte_size(f"{i}. {item['title']}\n")
+
+    if (limit is None or len(rows) <= limit) and (
+            budget is None or sum(cost(*row) for row in rows) <= budget):
+        return rows
+    result = []
+    for _, i, item in _rank_titles(sources, question)[:limit]:
+        if budget is not None:
+            size = cost(i, item)
+            if size > budget:
+                continue
+            budget -= size
+        result.append((i, item))
+    return result
 
 
-def related_titles(sources, question, limit=6):
+def related_titles(sources, question, limit=None, *, budget=None):
     """Offer topic context only. A match grants neither evidence nor a routing decision."""
     if not sources:
         return []
-    return [" ".join(item["title"].split())[:100]
-            for score, _, item in _rank_titles(sources, question)[:limit] if any(score)]
+    titles = []
+    for score, _, item in _rank_titles(sources, question)[:limit]:
+        if not any(score):
+            continue
+        title = " ".join(item["title"].split())
+        if budget is not None:
+            size = byte_size(title) + 4
+            if size > budget:
+                continue
+            budget -= size
+        titles.append(title)
+    return titles
 
 
-def document_ids(documents, sources, *, question=""):
+def document_ids(documents, sources, *, question="", window=None):
     """Resolve only numbers shown in the prompt, including JSON string numbers."""
-    numbers = {str(i): item["id"] for i, item in catalog_window(sources, question)}
+    if window is None:
+        window = catalog_window(sources, question)
+    numbers = {str(i): item["id"] for i, item in window}
     values = documents if isinstance(documents, list) else [documents]
     return list(dict.fromkeys(numbers[key] for value in values
                               if (key := str(value).strip()) in numbers))

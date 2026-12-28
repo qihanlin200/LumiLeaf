@@ -12,7 +12,9 @@ def revision():
     root = Path(__file__).resolve().parents[2]
     files = [p for folder in ("lumileaf/research_agent", "scripts/research_eval")
              for p in (root / folder).rglob("*.py") if "bundled_skills" not in p.parts]
-    files.append(root / "lumileaf/services/retrieval.py")
+    files.extend((root / "lumileaf/services").glob("*.py"))
+    files.extend((root / "lumileaf/research_agent/bundled_skills/answer-layout").rglob("*.md"))
+    files.extend((root / "lumileaf/research_agent/domain_skills").rglob("SKILL.md"))
     return content_id([(p.relative_to(root).as_posix(), content_id(p.read_text(encoding="utf-8")))
                        for p in sorted(files)])
 
@@ -26,6 +28,17 @@ def make_report(rows, strategy, prices=None, baseline=None):
     report = dict(schema=1, strategy=strategy, revision=revision(), prices=prices,
                   created=datetime.now(timezone.utc).isoformat(), rows=rows,
                   groups={name: summarize(group) for name, group in groups.items()})
+    fixtures = [r for r in rows if r["mode"] == "fixture" and "expect_publish" in r]
+    if fixtures:
+        positive = [r for r in fixtures if r["expect_publish"]]
+        negative = [r for r in fixtures if not r["expect_publish"]]
+        report["release"] = dict(
+            expected=len(positive), completed=sum(r["status"] == "已完成" and not r["issues"] for r in positive),
+            rejected=len(negative), blocked=sum(not r["issues"] for r in negative),
+            false_publish=sum(r["status"] in ("已完成", "部分完成") or bool(r.get("verdict")) for r in negative),
+            expected_pages=sum(len(r.get("expected_pages", [])) for r in positive),
+            **{key: sum(len(set(map(tuple, r.get("expected_pages", []))) & set(map(tuple, r.get(key, []))))
+                        for r in positive) for key in ("recalled_pages", "pages", "cited_pages")})
     if baseline:
         report["baseline"] = content_id(baseline)
         report["differences"] = compare(baseline, report)
@@ -39,9 +52,16 @@ def markdown(report):
              f"**{'通过' if report['passed'] else '未通过'}**　策略 `{report['strategy']}`　代码 `{report['revision'][:12]}`",
              "", "固定响应只验证程序行为。回放次数代表模拟请求，离线耗时不能用于预测线上交付时间。"
              if report["strategy"] != "history" else
-             "历史记录按原始用量统计。选材回放只重建输入，不调用模型。轨迹跨度仅供参考。", "",
-             "| 分组 | 样本 | 未通过 | 调用中位数 | 耗时中位数 ms | P90 ms | 正式完成率 |",
-             "|---|---:|---:|---:|---:|---:|---:|"]
+             "历史记录按原始用量统计。选材回放只重建输入，不调用模型。轨迹跨度仅供参考。", ""]
+    if report.get("release"):
+        v = report["release"]
+        lines += [
+            f"应发布且通过全部检查 **{v['completed']}/{v['expected']}**　"
+            f"应拦截且通过全部检查 **{v['blocked']}/{v['rejected']}**　误发布 **{v['false_publish']}**", "",
+            f"按样本累计 {v['expected_pages']} 个目标页，召回 {v['recalled_pages']}，"
+            f"完整送入请求 {v['pages']}，终稿引用 {v['cited_pages']}。", ""]
+    lines += ["| 分组 | 样本 | 未通过 | 调用中位数 | 耗时中位数 ms | P90 ms | 正式完成率 |",
+              "|---|---:|---:|---:|---:|---:|---:|"]
     def show(value):
         return "—" if value is None else str(value)
     for name, group in report["groups"].items():
@@ -51,11 +71,15 @@ def markdown(report):
                      f"{show(elapsed['median'])} | {show(elapsed['p90'])} | {show(group['completion_rate'])} |")
     lines.extend(["", "预期拒绝也计入尝试总数。是否通过按各题预设结果判断。缺失值以 — 表示。"])
     if report["strategy"] != "history":
+        if report.get("calibration"):
+            lines.extend(["", "## 评分器校准", "", "固定正反例仅用于检查评分规则，未实跑模型。", ""])
+            for key, v in report["calibration"].items():
+                lines.append(f"- {key}　{v['questions']} 题，{v['criteria']} 项判据，{v['controls']} 个正反例通过")
         lines.extend(["", "## 各场景的模拟请求次数", "", "| 场景 | 样本 | 中位数 | 最大值 | 未通过 |",
                       "|---|---:|---:|---:|---:|"])
         cases = {}
         for row in report["rows"]:
-            cases.setdefault(row["key"].split("/")[0], []).append(row)
+            cases.setdefault(row.get("title") or row["key"].split("/")[0], []).append(row)
         for name, samples in cases.items():
             stats = summarize(samples)
             calls = stats["distributions"]["calls"]
@@ -129,11 +153,13 @@ def change_baseline(root, folder=None):
         if report.get("strategy") not in ("merged", "separate") or not report["passed"]:
             raise ValueError("仅允许选用通过的离线样例报告")
         from .fixtures import CASES
+        from .framework import PROBES
         rows = report["rows"]
         required = {f"{case}/{order}/{cache}/{i}" for case in CASES for order in ("normal", "reverse")
                     for cache in ("cold", "warm") for i in (1, 2, 3)}
+        required.update(f"{name}/{i}" for name in PROBES for i in (1, 2, 3))
         if not required <= {r["key"] for r in rows} or any(r["issues"] for r in rows):
-            raise ValueError("基线需要全量开发题和留出题，冷、热缓存各至少三轮")
+            raise ValueError("基线需要全量框架场景、开发题和留出题，冷、热缓存各至少三轮")
         previous = selected(root, stack)
         if previous and any(d["regressions"] for d in compare(previous, report)):
             raise ValueError("发现逐题退化，保持原基线")

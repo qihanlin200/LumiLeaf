@@ -34,6 +34,21 @@ class PlanScopeTests(TestCase):
         self.assertNotIn("消融", json.dumps(state["tasks"], ensure_ascii=False))
         return state["tasks"]
 
+    def test_local_numbered_table_keeps_independent_and_experimental_checks(self):
+        task = dict(title="表内数值", role="实验核查", question="计算差值", goals=[1], documents=[1],
+                    reads=[dict(document=1, mode="table", query="Table 2")])
+        run = dict(question="表 2 两行相差多少？", library_only=True)
+        for kind, extra, expected in (("analysis", {}, True), ("analysis", {"independent_check": True}, False),
+                                      ("analysis", {"documents": [1, 2]}, False), ("experiment", {}, False),
+                                      ("analysis", {"reads": []}, False)):
+            with self.subTest(kind=kind, extra=extra):
+                plan = dict(goals=[dict(text="比较数值", verify="原表", kind=kind)], tasks=[dict(task, **extra)])
+                state = dict(purpose="general", documents=["a", "b"])
+                plan_node({}, run=run.copy(), state=state, emit=Mock(), publish=Mock(),
+                          call=Mock(return_value=json.dumps(plan)), sources=self.sources)
+                self.assertEqual(state["combined_reading"], expected)
+                self.assertEqual(bool(state["tasks"][0].get("collect_only")), expected)
+
     def test_named_mechanism_reuses_only_its_own_reads(self):
         first, second = self.plan_for("请结合 GridFlow 和关于延时的实证研究设计试点。仅使用当前任务提供的 7 篇 PDF。")
         self.assertEqual(first["documents"], ["b", "a"])

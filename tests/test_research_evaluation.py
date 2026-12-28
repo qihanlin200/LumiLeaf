@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from lumileaf.research_agent.storage import content_id
 from scripts.research_eval.fixtures import CASES, samples
+from scripts.research_eval.framework import PROBES, probes
 from scripts.research_eval.history import history_samples, load_run, reader_scores, validate_rubric
 from scripts.research_eval.metrics import compare, performance, quality, summarize
 from scripts.research_eval.report import baseline_stack, change_baseline, make_report, save_report, selected
@@ -21,16 +22,29 @@ class EvaluationTests(TestCase):
         self.assertEqual(len(rows), 4 * len(CASES))
         self.assertEqual([(r["key"], r["issues"]) for r in rows if r["issues"]], [])
         self.assertTrue(all(row["actual_calls"] == 0 for row in rows))
+        release = make_report(rows, "merged")["release"]
+        self.assertEqual((release["completed"], release["blocked"], release["false_publish"]), (28, 20, 0))
+        self.assertEqual(release["expected_pages"], release["cited_pages"])
         by_id = {r["key"]: r for r in rows}
-        self.assertEqual(by_id["selection/reverse/cold/1"]["calls"], 7)
+        self.assertEqual(by_id["selection/reverse/cold/1"]["calls"], 8)
         self.assertEqual(by_id["implementation/normal/cold/1"]["cache_rate"], 0)
         self.assertEqual(by_id["implementation/normal/warm/1"]["cache_rate"], 1)
         for case in ("wrong_ref", "omission", "empty", "budget"):
             self.assertEqual(by_id[case + "/normal/cold/1"]["status"], "未发布")
         self.assertEqual(by_id["repair/reverse/cold/1"]["revisions"], 1)
-        self.assertEqual(by_id["repair/reverse/cold/1"]["calls"], 7)  # Includes layout.
+        self.assertEqual(by_id["repair/reverse/cold/1"]["calls"], 8)  # Includes planning and layout.
         self.assertEqual(by_id["repair/reverse/cold/1"]["goal_coverage"], 0)
         self.assertEqual(by_id["verification/reverse/cold/1"]["condition_retention"], 1)
+
+    def test_framework_probes_are_independent_and_offline(self):
+        with patch("socket.socket.connect", side_effect=AssertionError("network disabled")) as connect:
+            for strategy in ("merged", "separate"):
+                rows = list(probes(strategy, 1))
+                self.assertEqual({r["key"] for r in rows}, {f"{name}/1" for name in PROBES})
+                self.assertEqual([(r["key"], r["issues"]) for r in rows if r["issues"]], [])
+                self.assertTrue(all(r["dimensions"] and r["actual_calls"] == 0 for r in rows))
+                self.assertIsNone(summarize(rows)["completion_rate"])
+        connect.assert_not_called()
 
     def test_cost_requires_complete_provider_data_and_latency_is_wall_time(self):
         request = dict(start_ms=5, first_ms=6, elapsed_ms=90, usage=dict(prompt_tokens=10, completion_tokens=20))
@@ -43,6 +57,21 @@ class EvaluationTests(TestCase):
         timing["requests"][0]["usage"].pop("completion_tokens")
         self.assertIsNone(performance(run, [1, 2])["estimated_cost"])
         self.assertIsNone(performance({})["calls"])
+
+    def test_request_union_and_subset_counters_require_complete_data(self):
+        usage = dict(prompt_tokens=20, completion_tokens=7, cached_input_tokens=13, reasoning_tokens=3)
+        rows = [dict(start_ms=t, elapsed_ms=d, usage=usage.copy()) for t, d in
+                ((100, 10), (25, 30), (28, 2), (5, 30))]
+        run = dict(workflow=dict(usage=dict(model_calls=4), timing=dict(requests=rows)))
+        stats = performance(run)
+        self.assertEqual((stats["provider_wall_ms"], stats["provider_ms"]), (60, 72))
+        self.assertEqual([stats[k] for k in ("prompt_tokens", "completion_tokens",
+                                             "cached_input_tokens", "reasoning_tokens")], [80, 28, 52, 12])
+        rows[0]["usage"].pop("reasoning_tokens")
+        self.assertIsNone(performance(run)["reasoning_tokens"])
+        rows.pop()
+        self.assertIsNone(performance(run)["cached_input_tokens"])
+        self.assertIsNone(performance(run)["provider_wall_ms"])
 
     def test_annotations_check_conditions_and_attribution_in_the_same_block(self):
         text = "窗口 128【E1】。\n\n结果 65【E2】。"
@@ -122,6 +151,10 @@ class EvaluationTests(TestCase):
                          cache=cache, status="已完成", calls=6, issues=[])
                     for case in CASES for order in ("normal", "reverse")
                     for cache in ("cold", "warm") for n in (1, 2, 3)]
+            with self.assertRaises(ValueError):
+                change_baseline(root, save_report(root, make_report(rows, "separate")))
+            rows.extend(dict(key=f"{name}/{i}", mode="framework", fixture=name, status="检查完成",
+                             calls=0, issues=[]) for name in PROBES for i in (1, 2, 3))
             first = save_report(root, make_report(rows, "separate"))
             change_baseline(root, first)
             rows[0]["calls"] = 5

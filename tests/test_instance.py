@@ -26,6 +26,15 @@ class InstanceTests(unittest.TestCase):
         task = self.process(['python', '-m', 'lumileaf', '--codex', 'research'])
         self.assertFalse(is_reader_process(task, Path.cwd()))
 
+    def test_startup_skips_expensive_lookups_for_unrelated_processes(self):
+        other = self.process(["editor"])
+        self.assertFalse(is_reader_process(other, Path.cwd()))
+        other.exe.assert_not_called()
+        other.name.return_value = "editor"
+        with patch("sys.frozen", True, create=True):
+            self.assertFalse(is_reader_process(other, Path.cwd()))
+        other.cmdline.assert_called_once()
+
     def test_terminate_then_force_kill_only_matching_process(self):
         old = self.process(); unrelated = self.process(['python', '-m', 'unittest'])
         with patch('lumileaf.services.instance.psutil.process_iter', return_value=[old, unrelated]), patch('lumileaf.services.instance.psutil.wait_procs', side_effect=[([], [old]), ([old], [])]):

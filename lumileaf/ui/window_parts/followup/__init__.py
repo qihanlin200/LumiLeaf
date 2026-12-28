@@ -7,6 +7,7 @@ from lumileaf.services.network import complete
 from lumileaf.ui.prompts.followup import FOLLOWUP_INSTRUCTION
 from lumileaf.ui.prompts.intent import INTENT_INSTRUCTION, parse_intent
 from lumileaf.services.themes import get_theme
+from lumileaf.services.persona import with_persona
 from lumileaf.services.sessions import ensure_sessions
 from lumileaf.services.retrieval import CITATION, PassageIndex, asks_about_assistant
 
@@ -185,9 +186,38 @@ class FollowupMixin:
         instruction = FOLLOWUP_INSTRUCTION
         evidence_header = "以下是论文资料。除标注为用户手动选区的片段外，均由应用自动检索。\n\n"
         question_header = "以下是用户的问题。\n\n"
-        recent_messages = [] if standalone else paper["messages"][-6:]
-        history = [{"role": m["role"], "content": CITATION.sub("", self.answer_with_page_numbers(m)[:6000])}
-                   for m in recent_messages]
+        from lumileaf.research_agent.context_capacity import input_capacity, byte_size
+        room = input_capacity(self.config)
+        if room is not None:
+            system = with_persona([dict(role="system", content=instruction)], theme=pack.identifier)[0]
+            headers = "" if standalone else evidence_header + question_header
+            room -= byte_size(system["content"] + headers + prompt)
+            if room < 0:
+                self.error("问题和选区已超出当前模型的可用输入空间，请缩小选区或更换模型。")
+                return
+            if skill_id:
+                room -= room // 3
+        history = []
+        history_room = room // 2 if room is not None else 36000 * 3
+        if not standalone:
+            turns = []
+            for message in paper["messages"]:
+                if message["role"] == "user":
+                    turns.append([])
+                if turns:
+                    turns[-1].append(message)
+            for turn in reversed(turns):
+                if turn[-1]["role"] != "assistant":
+                    continue
+                pair = [{"role": m["role"], "content": CITATION.sub("", self.answer_with_page_numbers(m))}
+                        for m in turn]
+                cost = sum(byte_size(m["content"]) + 12 for m in pair)
+                if cost > history_room:
+                    break
+                history_room -= cost
+                if room is not None:
+                    room -= cost
+                history[:0] = pair
         context, sources = "", {}
         try:
             if not standalone:
@@ -201,7 +231,8 @@ class FollowupMixin:
                 if not index.passages:
                     raise ValueError("PDF 无可提取文本，首版不支持 OCR。")
                 context, sources = index.context(
-                    question, 30000, selection=quote_passage, quote=quote,
+                    question, room if room is not None else 30000, selection=quote_passage, quote=quote,
+                    byte_limit=room is not None,
                 )
         except Exception as exc: self.error(str(exc)); return
         messages = [{"role": "system", "content": instruction}]

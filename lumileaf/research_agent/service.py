@@ -7,8 +7,10 @@ from uuid import uuid4
 from lumileaf.services.analysis import AnalysisStopped
 from .catalog import is_catalog_question
 from .conversation import recent_messages
+from .context_capacity import optional_room
 from .mindmap import mindmap_request
 from .memory import history_sources, project_leads, validate_history, versions
+from .notebook import activate, match_records
 from .storage import content_id, ensure_session, format_history, identify_evidence, session_memory
 from .policy import resolve, permitted_sources, PAPER_MCP, WEB_MCP
 from .workflow import execute
@@ -33,12 +35,13 @@ def snapshot(sources, config, paper_search, web_search, engine, *, metadata_only
             version = content_id(source.get("text", ""))
         versions.append(dict(source_id=source["id"], source_version_id=version))
     return dict(sources=versions, paper_search=paper_search, web_search=web_search,
-                search_engine=engine, model_config=content_id(config))
+                search_engine=engine, model_config=content_id({k: v for k, v in config.items() if not callable(v)}))
 
 
 def prepare_run(space, sources, question, config, *, old=None, history=None,
                 paper_search=False, web_search=False, engine="bing", policy=None, turn_policy=None,
-                preferences="", force_research=False, defer_versions=False, capability_version=None):
+                preferences="", force_research=False, defer_versions=False, capability_version=None,
+                memory_records=None, restart_node=None, command="", requested_skills=(), mention_text=""):
     session_id = ensure_session(space)
     if old and (old.get("project_id", space["id"]) != space["id"]
                 or old.get("session_id", "default") != session_id):
@@ -46,10 +49,21 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     policy = resolve({} if policy is None else policy, space.get("research_policy", {}),
                      {} if turn_policy is None else turn_policy, old.get("policy", {}) if old else {})
     sources = permitted_sources(sources, policy)
+    deep_search_enabled = bool(paper_search or web_search)
     paper_search = paper_search and bool((PAPER_MCP | {"crossref"}).intersection(policy["tools"]))
     web_search = web_search and bool((WEB_MCP | {"web", "openapi"}).intersection(policy["tools"]))
     if old:
         force_research = old.get("force_research", False)
+        requested_skills = old.get("requested_skills", ())
+        mention_text = old.get("mention_text", "")
+    if requested_skills and not set(requested_skills).issubset(policy.get("skills", requested_skills)):
+        raise ValueError("指定技能已停用或超出当前权限，请重新选择。")
+    if restart_node:
+        if not old:
+            raise ValueError("缺少原任务。")
+        if not old.get("scope"):
+            raise ValueError("旧任务没有可核对的资料快照，请重新发起研究。")
+        history = old.get("history", "")
     material = mindmap_request(question)
     if material is not None:
         force_research = paper_search = web_search = False
@@ -57,7 +71,9 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     # New desktop turns wait for a source-consuming route on the worker.
     deferred = defer_versions and not old and bool(sources)
     scope = snapshot(sources, config, paper_search, web_search, engine,
-                     metadata_only=deferred or (not force_research and is_catalog_question(question)))
+                     metadata_only=deferred or (not requested_skills and not force_research and is_catalog_question(question)))
+    if requested_skills:
+        scope["requested_skills"] = list(requested_skills)
     if deferred:
         scope["deferred"] = True
     if force_research:
@@ -66,6 +82,7 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     if epochs:
         scope["epochs"] = {s["id"]: epochs[s["id"]] for s in sources if s["id"] in epochs}
     conversation, memory, bindings, leads = [], "", [], []
+    candidates = []
     if material:
         history = ""
     if history is None:
@@ -73,25 +90,55 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
         end = next((i for i, item in enumerate(runs) if old and item["id"] == old["id"]), len(runs))
         memory = session_memory(space) if material is None else ""
         allowed = {s["id"] for s in sources}
-        conversation = recent_messages(space, runs[:end], allowed, bindings=bindings,
+        conversation = recent_messages(space, runs[:end], allowed, bindings=bindings, budget=optional_room(config, question, history=True),
                                        live=None if deferred else versions(scope),
                                        for_map=material == "", report_only=material == "" and "报告" in question)
-        if material is None and sources and (force_research or not is_catalog_question(question)):
+        if material is None and sources and (requested_skills or force_research or not is_catalog_question(question)):
             leads = project_leads(space, runs[:end], allowed, question)
+            if memory_records:
+                candidates, pages = match_records(space, runs[:end], memory_records, question, allowed)
+                leads = list(dict.fromkeys(pages + leads))
         history = format_history(memory, conversation)
     scope["history_sources"] = history_sources(bindings)
+    if restart_node:
+        scope["history_sources"] = old["scope"].get("history_sources", [])
+        conversation = deepcopy(old.get("conversation", []))
+        memory = old.get("memory", "")
+        leads = deepcopy(old.get("project_leads", []))
     scope["policy"] = content_id(policy)
     if capability_version:
         scope["capabilities"] = capability_version
     scope["context"] = content_id([session_id, history, preferences])
+    context = dict(scope=scope, conversation=conversation, history=history, memory=memory,
+                   session_id=session_id, preferences=preferences)
+    if requested_skills:
+        context.update(requested_skills=list(requested_skills), mention_text=mention_text)
+    if candidates:
+        if deferred:
+            context["_pending_recall"] = candidates
+        else:
+            activate(context, candidates, budget=optional_room(config, question, occupied=history))
     plan = old.get("plan", "") if old else ""
     reuse = bool(old and old.get("question") == question and old.get("scope") == scope
                  and all(item["source_version_id"] for item in scope["sources"]))
-    workflow = deepcopy(old.get("workflow")) if reuse else None
+    if restart_node and not reuse:
+        raise ValueError("资料版本、模型、授权或原始请求已变化，无法安全复用指定节点。请重新发起研究。")
+    workflow = deepcopy(old.get("workflow")) if reuse and not restart_node else None
     workflow = workflow or {"phase": "规划", "tasks": []}
+    from .nodes.review import draft_key
+    draft = workflow.get("draft")
+    workflow.pop("resume_draft", None)
+    if (reuse and draft and workflow.get("draft_blocks") and workflow.get("delivery_view")
+            and not workflow.get("publication")
+            and not workflow.get("revision_history") and not workflow.get("review_read")
+            and not workflow.get("pending_revision") and not workflow.get("followup_query")
+            and all(t.get("status") == "已完成" for t in workflow["tasks"])
+            and workflow.get("draft_key") == draft_key(workflow, old["evidence"], draft)):
+        workflow["resume_draft"] = dict(text=draft, blocks=workflow["draft_blocks"],
+                                         view=workflow["delivery_view"], contract=workflow.get("contract"))
     for field in ("publication", "approval", "final_reviews", "draft", "mindmap", "review_feedback",
                   "withheld", "closing", "active_revisions", "path_transitions", "issue_ledger",
-                  "draft_blocks", "solutions", "writing_view", "rewrite_article", "revision_history",
+                  "draft_blocks", "solutions", "writing_view", "visual_outline", "rewrite_article", "revision_history",
                   "stalled_reviews", "contract", "review_read", "revision_count"):
         workflow.pop(field, None)
     if workflow["tasks"]:
@@ -115,26 +162,31 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     latest = related[-1] if related else old
     if latest and old and latest["id"] != old["id"]:
         raise ValueError("该任务已有后续运行，请从最新记录续跑")
-    return dict(
-        conversation=conversation, memory=memory, force_research=force_research,
+    run = dict(
+        **context, force_research=force_research,
         history_versions=bindings if deferred and any(bindings) else [], project_leads=leads,
-        session_id=session_id, preferences=preferences, policy=policy, epoch=latest.get("epoch", 1)+1 if latest else 1,
+        policy=policy, epoch=latest.get("epoch", 1)+1 if latest else 1,
         usage_before=deepcopy(((latest or {}).get("workflow") or {}).get("usage",
                               (latest or {}).get("usage_before", {}))),
         id=run_id, project_id=space["id"], task_id=task_id,
-        scope=scope, workflow=workflow, question=question, plan=plan,
-        query=f"{question}\n{plan}", history=history, sources=[item["id"] for item in sources],
+        workflow=workflow, question=question, plan=plan,
+        query=f"{question}\n{plan}", sources=[item["id"] for item in sources],
         status="运行中", answer="", trace=[], parent=old["id"] if old else None,
         evidence=deepcopy(old["evidence"]) if reuse else [],
         scanned=old["scanned"] if reuse else 0, academic=paper_search or web_search,
         paper_search=paper_search, web_search=web_search, search_engine=engine,
+        deep_search_enabled=deep_search_enabled,
         academic_done=bool(reuse and old.get("academic_done")),
     )
+    if restart_node:
+        from .restart import restore
+        return restore(run, old, restart_node, command)
+    return run
 
 
 def execute_run(run, sources, config, key, theme, limit, emit, *, include_model_details=False):
     sequence = 0
-    node_id = "plan"
+    node_id = run.get("restart", {}).get("node", "plan")
     anchors = {}
 
     def freeze_versions():
@@ -185,8 +237,17 @@ def execute_run(run, sources, config, key, theme, limit, emit, *, include_model_
     if limit is not None:
         limit.current_scope = current_scope
     try:
-        if run.get("history_versions") and (run.get("force_research") or not is_catalog_question(run["question"])):
+        pending = run.pop("_pending_recall", [])
+        if (pending or run.get("history_versions")) and (
+                run.get("requested_skills") or run.get("force_research") or not is_catalog_question(run["question"])):
             freeze_versions()
+        if pending:
+            activate(run, pending, budget=optional_room(config, run["question"], occupied=run.get("history", "")))
+            if run.get("recalled"):
+                forward("memory_recall", {key: run[key] for key in ("scope", "memory", "history", "recalled")})
+        if run.get("recalled"):
+            forward("trace", "记忆召回 · " + "、".join(
+                f"{m['kind']}（{m['run'][:8]}）" for m in run["recalled"]))
         result = execute(run, sources, config, key, theme, limit, forward)
     except AnalysisStopped:
         result = ("已停止" if limit.stop.is_set() else "达到时间上限"), ""

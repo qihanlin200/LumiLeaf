@@ -1,12 +1,13 @@
 """Integration coverage for the native diagram and trace using real workspace events."""
 from copy import deepcopy
 from PySide6.QtCore import QPoint, QPointF, QRect, Qt, QUrl
-from PySide6.QtGui import QPainterPathStroker, QWheelEvent
+from PySide6.QtGui import QNativeGestureEvent, QPainterPathStroker, QPointingDevice, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QComboBox, QLabel, QPushButton
+from PySide6.QtWidgets import QComboBox, QLabel, QPushButton, QTabBar
 
 from lumileaf.research_agent.operations import RunLimit
 from lumileaf.research_agent.service import prepare_run
+from lumileaf.ui.research_activity import activity_rows
 from lumileaf.ui.theme import apply_theme, current_theme, theme_color
 from tests.ui.base import WindowTestCase
 
@@ -218,6 +219,7 @@ class BranchTraceTests(WindowTestCase):
         w = self.w
         _, _, flow, trace, card = w.turn_rows[self.run["id"]]
         self.assertTrue(card.actions.isVisible())
+        self.assertTrue(card.report_action.isHidden())
         self.assertTrue(flow.isChecked())
         self.assertEqual((flow.text(), trace.text()), ("工作流", "执行追踪"))
         self.assertFalse(flow.icon().isNull() or trace.icon().isNull())
@@ -246,6 +248,116 @@ class BranchTraceTests(WindowTestCase):
         self.assertFalse(other_trace.isChecked())
         self.assertTrue(trace.isChecked())
 
+    def test_local_trace_hides_token_metrics_with_and_without_duration(self):
+        self.event("trace", "建立页索引 · p.4", "task-1")
+        self.event("trace", "读取证据 · 论文 · 8 段 · 0.77 秒", "task-1")
+        self.show_trace()
+        self.w.render_trace(self.run)
+        for i in (3, 4):
+            self.w.toggle_trace(i)
+            labels = [l.text() for l in self.w.trace.rows[i].findChildren(QLabel)]
+            self.assertFalse({"输入", "输出"}.intersection(labels))
+            self.assertIn("事件摘要", labels)
+            if i == 4:
+                self.assertIn("770 ms", labels)
+
+    def test_compact_result_opens_output_only_tab_for_exact_model(self):
+        w = self.w
+        thinking = w.turn_rows[self.run["id"]][-1].thinking
+        text = "**简明结论：** 应先核验原文。\n\n" + "保留具体证据【E2】。" * 250 + "末尾细节"
+        target = len(self.run["trace"])
+        self.event("trace", "生成回答 · model-B · 8 段证据", "task-2")
+        self.event("task_chunk", text[:500], "task-2")
+        QTest.qWait(70)
+        live = thinking.rows[-1]
+        self.assertLessEqual(len(live.body.text()), 183)
+        self.assertEqual(live.target, target)
+        count = w.tabs.count()
+        w.sidebar_toggle.setChecked(True)
+        live.link.click()
+        pane = w.tabs.currentWidget()
+        self.assertTrue(pane.isVisible())
+        self.assertEqual(w.tabs.count(), count+1)
+        self.assertEqual(w.tabs.tabText(w.tabs.currentIndex()), "模型输出 B")
+        self.assertEqual(pane.source.toPlainText(), text[:500])
+        self.event("task_chunk", text[500:1000], "task-2")
+        QTest.qWait(70)
+        self.assertEqual(pane.source.toPlainText(), text[:1000])
+        self.event("trace", "生成回答 · model-C · 5 段证据", "task-3")
+        self.event("trace_model", dict(messages=[], response="另一分支"), "task-3")
+        self.event("trace_model", dict(messages=[dict(role="system", content="内部请求")],
+                                       response=text, model="model-B"), "task-2")
+        self.event("trace_usage", dict(prompt_tokens=42, completion_tokens=23), "task-2")
+        self.event("trace", "子任务结果 · 已完成", "task-3")
+        self.state["tasks"][2].update(answer="另一分支", status="已完成")
+        self.event("trace", "子任务结果 · 已完成", "task-2")
+        self.state["tasks"][1].update(answer=text, status="已完成")
+        self.event("workflow", (deepcopy(self.state), []))
+        QTest.qWait(80)
+        row = next(r for r in thinking.rows if r.key == "task-2")
+        self.assertTrue(row.body.text().startswith("应先核验原文。"))
+        self.assertNotIn("末尾细节", row.body.text())
+        self.assertTrue(row.link.isVisible())
+        self.assertEqual(row.target, target)
+        self.assertIn("查看详情", row.link.text())
+        self.assertTrue(pane.preview.isVisible())
+        self.assertIn("末尾细节", pane.preview.toPlainText())
+        self.assertNotIn("内部请求", pane.preview.toPlainText())
+        self.assertNotIn("另一分支", pane.preview.toPlainText())
+        self.assertEqual(pane.preview.verticalScrollBar().value(), 0)
+        pane.raw.click()
+        self.assertTrue(pane.source.isVisible())
+        self.assertEqual(pane.source.toPlainText(), text)
+        next(r for r in thinking.rows if r.key == "task-3").link.click()
+        self.assertEqual(w.tabs.count(), count+2)
+        self.assertEqual(w.tabs.currentWidget().output, "另一分支")
+        row.link.click()
+        self.assertIs(w.tabs.currentWidget(), pane)
+        self.assertEqual(w.tabs.count(), count+2)
+        self.assertNotIn((self.run["id"], target), w.expanded_trace)
+        close = w.tabs.tabBar().tabButton(w.tabs.currentIndex(), QTabBar.ButtonPosition.RightSide)
+        close.click()
+        self.assertEqual(w.tabs.indexOf(pane), -1)
+        row.link.click()
+        self.assertEqual(w.tabs.currentWidget().output, text)
+        w.close_detail()
+        self.assertEqual(w.tabs.count(), count)
+        self.assertEqual(self.run["workflow"]["tasks"][1]["answer"], text)
+
+    def test_legacy_results_batch_and_local_collection_have_distinct_targets(self):
+        tasks = [dict(status="已完成", answer="答案" * 200, collect_only=i in (2, 3))
+                 for i in range(1, 5)]
+        tasks[2]["answer"] = ""
+        run = dict(status="已完成", workflow=dict(tasks=tasks, reviews=[dict(id="check-1", batch=[2, 3])]),
+                   trace_nodes={"0": "task-1", "1": "task-2", "2": "task-3", "3": "check-1", "4": "task-4"},
+                   trace_models={"0": {}, "3": {}},
+                   trace=[("2026-01-01T12:00:00", text) for text in
+                          ("生成回答 · model", "子任务结果 · 已完成", "子任务结果 · 已完成", "原文回读 · 3/3",
+                           "生成回答 · 历史模型")])
+        rows = {r[0]: r for r in activity_rows(run, {}) if r[2] == "子任务结果"}
+        self.assertEqual(rows["task-1"][-1], 0)
+        self.assertEqual(rows["task-2"][-1], 3)
+        self.assertIsNone(rows["task-3"][-1])
+        self.assertEqual(rows["task-4"][-1], ("subtask", 4))
+        self.assertLessEqual(len(rows["task-4"][4]), 180)
+
+    def test_details_for_saved_task_and_structured_model_response(self):
+        w = self.w
+        self.state["tasks"][0].update(status="已完成", answer="历史正文" * 120 + "保留引用【E7】")
+        self.event("workflow", (deepcopy(self.state), []))
+        self.event("trace", "任务规划 · 研究计划", "plan")
+        payload = '{"report":["计划一","计划二"]}'
+        self.event("trace_model", dict(messages=[], response=payload), "plan")
+        w.refresh_pending_trace()
+        QTest.qWait(80)
+        thinking = w.turn_rows[self.run["id"]][-1].thinking
+        next(r for r in thinking.rows if r.key == "task-1").link.click()
+        self.assertIn("保留引用【E7】", w.tabs.currentWidget().preview.toPlainText())
+        next(r for r in thinking.rows if r.title.text() == "研究计划").link.click()
+        pane = w.tabs.currentWidget()
+        self.assertIn('    "计划二"', pane.preview.toPlainText())
+        self.assertEqual(pane.source.toPlainText(), payload)
+
     def test_long_stream_ends_at_footer_after_reflow_and_collapse(self):
         w = self.w
         w.show_sent_message(self.run)
@@ -256,6 +368,9 @@ class BranchTraceTests(WindowTestCase):
                      "保留 BaseMemoryProvider 的 Encode / Store / Retrieve / Manage 接口【E43】。\n\n")
         for task in self.state["tasks"][:2]:
             task.update(status="已复用", answer=paragraph*14)
+        # Many compact rows, rather than one unbounded response, fill the timeline.
+        for i in range(12):
+            self.event("trace", f"读取证据 · 论文 {i} · {paragraph.strip()}", "task-3")
         self.event("workflow", (deepcopy(self.state), []))
         self.event("task_chunk", paragraph*12, "task-3")
 
@@ -325,6 +440,8 @@ class BranchTraceTests(WindowTestCase):
         thinking = self.w.turn_rows[self.run["id"]][-1].thinking
         timeline = thinking.body
         bar = timeline.verticalScrollBar()
+        for i in range(16):
+            self.event("trace", f"读取证据 · 文献 {i}", "task-1")
         self.event("task_chunk", "研究资料" * 650, "task-1")
         QTest.qWait(140)
         self.assertGreater(bar.value(), 120)
@@ -337,6 +454,7 @@ class BranchTraceTests(WindowTestCase):
         wheel(100)
         self.assertEqual(bar.value(), start - 100)
         self.assertEqual(area.verticalScrollBar().value(), outer)
+        self.event("trace", "读取证据 · 新增文献", "task-2")
         self.event("task_chunk", "继续" * 120, "task-1")
         QTest.qWait(110)
         self.assertEqual(bar.value(), start - 100)
@@ -588,6 +706,50 @@ class BranchTraceTests(WindowTestCase):
         self.assertEqual(view.height(), original_height)
         self.assertGreater(graph.width(), view.viewport().width())
         self.assertEqual(graph.buttons["plan"].width(), rect["plan"].width())
+
+    def test_workflow_pinch_keeps_pointer_and_scales_clickable_nodes_and_paths(self):
+        view, graph = self.w.path_view, self.w.graph
+        view.setFixedSize(330, 230)
+        self.app.processEvents()
+        view.pan.stop()
+        node = graph.buttons["task-2"]
+        view.horizontalScrollBar().setValue(node.geometry().center().x() - 150)
+        view.verticalScrollBar().setValue(node.y() - 40)
+        local = QPointF(node.rect().center())
+        point = node.mapTo(view.viewport(), local)
+        original = node.width()
+        gesture = QNativeGestureEvent(Qt.NativeGestureType.ZoomNativeGesture,
+                                      QPointingDevice.primaryPointingDevice(), 2,
+                                      local, local, node.mapToGlobal(local), .25, QPointF())
+        self.app.sendEvent(node, gesture)
+        self.app.processEvents()
+        self.assertTrue(gesture.isAccepted())
+        self.assertAlmostEqual(graph.zoom, 1.25)
+        self.assertAlmostEqual(node.width(), original*1.25, delta=1)
+        self.assertLessEqual((node.mapTo(view.viewport(), QPointF(node.rect().center())) - point).manhattanLength(), 3)
+        self.assertAlmostEqual(graph.connectors["plan", "task-2"][0].currentPosition().y(), node.y()-5, delta=1)
+        self.check_connections_avoid_cards()
+        # Zooming out exposes the bare viewport around the graph.
+        gesture = QNativeGestureEvent(Qt.NativeGestureType.ZoomNativeGesture,
+                                      QPointingDevice.primaryPointingDevice(), 2,
+                                      point, point, view.viewport().mapToGlobal(point), -.2, QPointF())
+        self.app.sendEvent(view.viewport(), gesture)
+        self.assertTrue(gesture.isAccepted())
+        self.assertAlmostEqual(graph.zoom, 1)
+        for modifier in (Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.MetaModifier):
+            before = graph.zoom
+            event = QWheelEvent(point, view.viewport().mapToGlobal(point), QPoint(0, -32), QPoint(),
+                                Qt.MouseButton.NoButton, modifier, Qt.ScrollPhase.ScrollUpdate, False)
+            self.app.sendEvent(view.viewport(), event)
+            self.assertLess(graph.zoom, before)
+        view.zoom_at(.01, point)
+        self.assertEqual(graph.zoom, .4)
+        self.check_connections_avoid_cards()
+        view.zoom_at(100, point)
+        self.assertEqual(graph.zoom, 2.5)
+        self.check_connections_avoid_cards()
+        QTest.mouseClick(node, Qt.MouseButton.LeftButton)
+        self.assertEqual(self.w.trace.path_focus, "task-2")
 
     def test_three_parallel_cards_fit_a_medium_sidebar_after_resize(self):
         view = self.w.path_view
@@ -841,6 +1003,84 @@ class BranchTraceTests(WindowTestCase):
             QTest.qWait(10)
         self.fail("报告网页未响应")
 
+    def test_discussion_footer_opens_the_clicked_turns_full_report(self):
+        w = self.w
+        first = w.turn_rows[self.run["id"]][-1]
+        self.assertTrue(first.report_action.isHidden())
+        self.event("done", ("已完成", "第一轮正文"))
+        other = dict(self.run, id="second", question="第二个问题", answer="第二轮正文")
+        self.space["runs"].append(other)
+        w.render()
+        QTest.qWait(40)
+        for run in (self.run, other):
+            _, _, flow, trace, card = w.turn_rows[run["id"]]
+            action = card.report_action
+            self.assertTrue(action.isVisible())
+            self.assertEqual(action.text(), "研究报告")
+            self.assertFalse(action.isCheckable() or action.icon().isNull())
+            self.assertGreater(action.x(), trace.x())
+            self.assertEqual(action.height(), trace.height())
+            QTest.mouseClick(action, Qt.MouseButton.LeftButton)
+            self.assertEqual(w.work_tabs.currentIndex(), 2)
+            self.assertFalse(w.report_history.isVisible())
+            self.assertEqual(w.report_turn, run["id"])
+            self.assertIn(run["answer"], self.report_js("document.querySelector('article').innerText"))
+            w.work_tabs.setCurrentIndex(0)
+            self.app.processEvents()
+
+    def test_repeat_report_reuses_topic_without_changing_chat_or_trace(self):
+        from unittest.mock import patch
+        w = self.w
+        title = "如何验证自进化 Agent 的改进"
+        self.run["question"] = title
+        self.event("done", ("已完成", "第一版"))
+        again = dict(self.run, id="repeated", question="重新研究", answer="本次重新核验后的结果")
+        self.space["runs"].append(again)
+        w.render()
+        bubble = w.turn_rows["repeated"][0].findChild(QLabel, "ResearchQuestionBubble")
+        self.assertEqual(bubble.text(), "重新研究")
+
+        def repeated_title(history):
+            return next(entry[2] for entry in history.snapshot[1] if entry[1] == again["id"])
+
+        w.work_tabs.setCurrentIndex(3)
+        self.assertEqual(repeated_title(w.chat), "重新研究")
+        w.work_tabs.setCurrentIndex(2)
+        self.assertEqual(repeated_title(w.report_history), title)
+        w.open_detail(QUrl("research-report:1"))
+        self.assertEqual(self.report_js("document.title"), title)
+        self.assertEqual(self.report_js("document.querySelector('h1').textContent"), title)
+        self.assertIn(again["answer"], self.report_js("document.querySelector('article').innerText"))
+        self.assertIn(f"## {title}\n", w.markdown_report(self.space, again))
+        with patch("lumileaf.ui.research.QFileDialog.getSaveFileName", return_value=("", "")) as save:
+            w.export_report(again)
+        self.assertIn(title, save.call_args.args[2])
+        self.assertEqual(again["question"], "重新研究")
+
+    def test_report_sources_fold_together_and_reopen_from_links(self):
+        self.run.update(status="已完成", answer="比较【E1】【E2】", evidence=[
+            dict(kind="paper", title=title, page=0, text="支持材料") for title in ("Alpha", "Beta")])
+        self.w.open_detail(QUrl("research-report:0"))
+        self.assertTrue(self.report_js("""
+            (() => {
+              const group=document.querySelector('#sources'), header=group.querySelector('summary');
+              const first=document.querySelector('#e1'), second=document.querySelector('#e2');
+              if(group.open || !header.innerText.includes('2 段')) return false;
+              header.click();
+              if(!group.open || first.open || second.open) return false;
+              second.querySelector('summary').click();
+              header.click();
+              if(group.open) return false;
+              header.click();
+              return group.open && !first.open && second.open;
+            })()
+        """))
+        for _ in range(2):
+            self.report_js("document.querySelector('#sources > summary').click()")
+            self.report_js("document.querySelector('nav a[href=\"#sources\"]').click()")
+            QTest.qWait(60)
+            self.assertTrue(self.report_js("document.querySelector('#sources').open"))
+
     def test_report_reuses_layout_and_keeps_disclosures_independent(self):
         w = self.w
         self.state.update(phase="完成", path_step="result", quality="已核实", gap="仍需环境复测",
@@ -852,7 +1092,7 @@ class BranchTraceTests(WindowTestCase):
             dict(component="Callout", items=[dict(title="核心判断", blocks=[0])])])))
         self.event("done", ("已完成", "原理说明【E1】"), "result")
         self.assertEqual([w.work_tabs.tabText(i) for i in range(w.work_tabs.count())],
-                         ["研究讨论", "引用矩阵", "研究报告", "执行记录", "知识库"])
+                         ["研究讨论", "引用矩阵", "研究报告", "执行记录", "知识库", "研究记忆"])
         _, reply, _, _, card = w.turn_rows[self.run["id"]]
         self.assertFalse(card.thinking.body.isVisible())
         self.assertEqual(reply.text().count("research-report:0"), 1)
@@ -869,6 +1109,7 @@ class BranchTraceTests(WindowTestCase):
         self.assertGreater(page.questions.y(), page.preview.geometry().bottom())
         self.report_js("document.querySelector('.cite').click()")
         QTest.qWait(60)
+        self.assertTrue(self.report_js("!!document.querySelector('#sources[open] #e1[open]')"))
         self.assertEqual(w.detail_run[1], 1)
         self.assertFalse(page.questions.content.isVisible())
         w.work_tabs.setCurrentIndex(1)
@@ -937,6 +1178,35 @@ class BranchTraceTests(WindowTestCase):
         self.assertTrue(self.report_js("""
             [...document.querySelectorAll('nav a')].every(link=>
                 document.querySelector(link.hash).textContent===link.textContent)
+        """))
+
+    def test_visual_report_keeps_wrapped_chinese_heading_inside_section(self):
+        from lumileaf.research_agent.storage import content_id
+
+        answer = "## 保留任务必须严格打赢当前版本，且需要核对评测条件\n\n两个版本采用相同的评测条件。\n\n核对运行日志。"
+        self.run["policy"] = dict(local_tools=["local.visual_explainer"])
+        design = dict(version=1, answer_id=content_id(answer), plan=dict(register="blueprint", numbered=True))
+        self.event("answer_layout", dict(report_design=design))
+        self.event("done", ("已完成", answer))
+        self.w.open_detail(QUrl("research-report:0"))
+        self.assertEqual(self.report_js("document.documentElement.dataset.register"), "blueprint")
+        self.assertTrue(self.report_js("""
+            (() => {
+                const heading = document.querySelector('section.chapter > h2');
+                heading.style.maxWidth = '12em';
+                const range = document.createRange();
+                range.selectNodeContents(heading);
+                const text = range.getBoundingClientRect();
+                const box = heading.getBoundingClientRect();
+                const [first, second] = heading.parentElement.querySelectorAll('[data-pr-block] > p');
+                const em = parseFloat(getComputedStyle(first).fontSize);
+                const titleGap = first.getBoundingClientRect().top - box.bottom;
+                const paragraphGap = second.getBoundingClientRect().top - first.getBoundingClientRect().bottom;
+                return range.getClientRects().length > 1 && text.top >= box.top && text.bottom <= box.bottom
+                    && heading.scrollWidth <= heading.clientWidth
+                    && titleGap > 0 && titleGap < .5 * em
+                    && paragraphGap > titleGap && paragraphGap < .75 * em;
+            })()
         """))
 
     def test_sidebar_toggle_and_report_wheel_keep_table_in_view(self):
@@ -1066,6 +1336,7 @@ class BranchTraceTests(WindowTestCase):
         from PySide6.QtWidgets import QMessageBox
         from tests.ui.research.test_report_tools import sample
         self.run.update(sample())
+        self.run["evidence"][2]["text"] = "Third source excerpt"
         w = self.w
         w.open_detail(QUrl("research-report:0"))
         root = Path(self.temp.name)
@@ -1081,7 +1352,10 @@ class BranchTraceTests(WindowTestCase):
             QTest.qWait(20)
         self.assertFalse(self.errors)
         with fitz.open(root / "paper.pdf") as pdf:
-            self.assertIn("验证方案", "".join(page.get_text() for page in pdf))
+            printed = "".join(page.get_text() for page in pdf)
+            self.assertIn("验证方案", printed)
+            self.assertIn("Third source excerpt", printed)
+        self.assertFalse(self.report_js("document.querySelector('#sources').open"))
         next(b for b in self.window.findChildren(QMessageBox) if b.isVisible()).reject()
         with patch("lumileaf.ui.research.QFileDialog.getSaveFileName",
                    return_value=(str(root / "paper.html"), "")):
@@ -1223,6 +1497,19 @@ class BranchTraceTests(WindowTestCase):
         self.assertEqual([p for p, _ in graph.flow_paths], [path])
         self.assertNotIn(("audit", "result"), graph.connectors)
         self.assertEqual(graph.buttons["result"].node["title"], "交付修订稿")
+
+        view = self.w.path_view
+        view.setFixedWidth(740)
+        self.app.processEvents()
+        for scale in (1, .65, 1.6):
+            view.zoom_at(scale/graph.zoom, QPointF(200, 150))
+            self.app.processEvents()
+            draft, result = (graph.buttons[key].geometry() for key in ("draft", "result"))
+            path, _ = graph.connectors["draft", "result"]
+            self.assertAlmostEqual(draft.left() - path.boundingRect().left(), 18*scale, delta=2)
+            self.assertAlmostEqual(path.currentPosition().y(), result.center().y(), delta=2)
+            self.assertLess(path.currentPosition().x(), result.left())
+            self.check_connections_avoid_cards()
 
     def test_draft_return_only_animates_real_transition_then_reaudit_and_publish(self):
         graph = self.w.graph

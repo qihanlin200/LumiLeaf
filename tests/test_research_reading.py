@@ -85,15 +85,15 @@ class ReadingTests(TestCase):
         self.assertEqual(rows, [])
         self.assertIn("未定位", notes[0])
 
-    def test_full_read_empty_page_and_bounded_continuation(self):
+    def test_full_read_empty_page_and_all_requested_pages(self):
         src = self.pdf(["one", "", "three"])
         rows, notes, _ = self.read(src, dict(mode="full"))
         self.assertEqual([r["page"] for r in rows], [0, 2])
         self.assertIn("第 2 页无可提取文字", notes[0])
         src = self.pdf([str(n) for n in range(12)], name="large")
         rows, notes, _ = self.read(src, dict(mode="full"))
-        self.assertEqual(len(rows), 8)
-        self.assertIn("9–12", notes[0])
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(notes, [])
         rows, notes, hit = self.read(src, dict(mode="pages", start=9, end=12))
         self.assertTrue(hit)
         self.assertEqual(rows[-1]["text"], "11")
@@ -230,12 +230,15 @@ class ReadingTests(TestCase):
         run = prepare_run(dict(id="project"), [src], "如何实现", config, force_research=True)
         plan = dict(tasks=[dict(title="method", question="implementation", documents=[1],
                                 reads=[dict(document=1, mode="pages", start=2)])])
-        responses = iter([dict(source="library"), plan, "流程【E1】",
-                          dict(gap="验证条件", target=1, query="validation",
-                               read=dict(ref=1, mode="pages", start=3)),
-                          "验证【E2】", dict(claims=[dict(task=1, claim="验证", support="直接支持", refs=[2])]),
-                          "报告【E2】", dict(verdict="PASS", covers_request=True,
-                                            checks=[dict(goal=1, status="met", blocks=["B1"])])])
+        answers = [dict(source="library"), plan, "流程【E1】",
+                   dict(gap="验证条件", target=1, query="validation",
+                        read=dict(ref=1, mode="pages", start=3)),
+                   "验证【E2】", dict(claims=[dict(task=1, claim="验证", support="直接支持", refs=[2])]),
+                   dict(chapters=[dict(heading="验证条件", focus="解释补查结果", refs=[2], visual="prose")]),
+                   "报告【E2】", dict(verdict="PASS", covers_request=True,
+                                     checks=[dict(goal=1, status="met", blocks=["B1"])]),
+                   dict(engine="native")]
+        responses = iter(answers)
         inputs, events = [], {}
 
         def model(config, key, messages, **kwargs):
@@ -248,10 +251,28 @@ class ReadingTests(TestCase):
         self.assertIn("Procedure", inputs[1])
         self.assertNotIn("validation result", inputs[2])
         self.assertIn("validation result", inputs[4])
+        excerpts = {r["ref"]: r["excerpt"] for r in json.loads(inputs[6])["evidence"]}
+        self.assertIn("validation result", excerpts[2])
+        self.assertIn("解释补查结果", inputs[7])
         state, evidence = events["workflow"]
         self.assertEqual([x["page"] for x in evidence], [1, 2])
         self.assertEqual(state["tasks"][0]["material_view"]["visible"], [1])
         self.assertEqual(state["supplement_count"], 1)
+
+        run.update(workflow=state, evidence=evidence, status=result[0], answer=result[1])
+        for node, first_call in (("extra-1", 4), ("revise-1-1", 4), ("check-2", 5)):
+            with self.subTest(node=node):
+                restored = json.loads(json.dumps(run))
+                retry = prepare_run(dict(id="project", runs=[restored]), [src], run["question"],
+                                    config, old=restored, restart_node=node)
+                responses = iter(answers[first_call:])
+                inputs.clear()
+                self.assertEqual(execute(retry, [src], config, "", "dark", RunLimit(),
+                                         events.__setitem__, model=model), result)
+                self.assertEqual(len(inputs), len(answers) - first_call)
+                state, evidence = events["workflow"]
+                self.assertEqual([x["page"] for x in evidence], [1, 2])
+                self.assertEqual(len(state["reviews"]), 2)
 
     def test_invalid_supplement_never_becomes_broad_search(self):
         for ref in (2, 3, True):

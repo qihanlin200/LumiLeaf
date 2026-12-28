@@ -1,12 +1,13 @@
 """Compile bounded, source-linked relations into Mermaid without accepting diagram code."""
 import re
+from textwrap import wrap
 
 from .report_tools import inline_text
 
 
 def _label(value):
     text = inline_text(value)
-    if not isinstance(text, str) or not re.fullmatch(r"[\w +./-]{1,28}", text) or not text.strip():
+    if not isinstance(text, str) or not re.fullmatch(r"[\w +./-]+", text) or not text.strip():
         raise ValueError("label")
     return text.strip()
 
@@ -33,9 +34,9 @@ def checked_diagram(spec, sources):
     if type(block) is not int or block not in sources or position not in ("before", "after"):
         raise ValueError("插图位置")
     entries = spec.get("edges")
-    if not isinstance(entries, list) or not 2 <= len(entries) <= 10:
+    if not isinstance(entries, list) or len(entries) < 2:
         raise ValueError("连线数量")
-    edges, names = [], set()
+    edges = []
     last, offset = 0, 0
     for entry in entries:
         if not isinstance(entry, dict):
@@ -52,10 +53,7 @@ def checked_diagram(spec, sources):
             raise ValueError("消息与正文顺序不符")
         pos = _locate(sources[ref], edge, offset if kind == "sequence" and ref == last else 0)
         last, offset = ref, pos + 1
-        names.update((edge["from"], edge["to"]))
         edges.append(edge)
-    if len(names) > (4 if kind == "sequence" else 8):
-        raise ValueError("节点数量")
     result = dict(kind=kind, block=block, position=position, edges=edges)
     if spec.get("basis") in ("example", "proposal", "reported"):
         result["basis"] = spec["basis"]
@@ -64,6 +62,9 @@ def checked_diagram(spec, sources):
 
 def mermaid_source(diagram):
     """Identifiers and syntax are local. Only previously checked labels enter the output."""
+    def wrapped(text):
+        return "<br/>".join(wrap(text, width=16, break_on_hyphens=False))
+
     ids = {}
     for edge in diagram["edges"]:
         for key in ("from", "to"):
@@ -71,9 +72,9 @@ def mermaid_source(diagram):
     sequence = diagram["kind"] == "sequence"
     lines = ["sequenceDiagram" if sequence else "flowchart TD"]
     for name, key in ids.items():
-        lines.append(f"participant {key} as {name}" if sequence else f'{key}["{name}"]')
+        lines.append(f"participant {key} as {wrapped(name)}" if sequence else f'{key}["{wrapped(name)}"]')
     for edge in diagram["edges"]:
-        a, b, label = ids[edge["from"]], ids[edge["to"]], edge["label"]
+        a, b, label = ids[edge["from"]], ids[edge["to"]], wrapped(edge["label"])
         if sequence:
             lines.append(f"{a}->>{b}: {label}")
         else:

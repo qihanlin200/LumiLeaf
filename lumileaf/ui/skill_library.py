@@ -360,12 +360,17 @@ class SkillLibrary(CapabilityPage, QWidget):
             return
         workflow = data["manifest"].get("workflow", {})
         if workflow:
-            minimum = workflow.get("min_tasks", 2)
-            maximum = workflow.get("max_tasks", 3)
-            supplements = workflow.get("max_supplements", 1)
+            minimum = workflow.get("min_tasks", 1)
+            maximum = workflow.get("max_tasks")
+            supplements = workflow.get("max_supplements")
             source = "网页" if workflow.get("default_external_source") == "web" else "学术资料"
             limit = f"最多补查 {supplements} 次" if supplements else "不追加补查"
-            body.addWidget(label(f"子任务 {minimum}–{maximum} 个    ·    {limit}    ·    默认来源 {source}",
+            if supplements is None:
+                limit = "按通用预算补查"
+            tasks = f"至少 {minimum} 个" if minimum > 1 else "按需拆分"
+            if maximum is not None:
+                tasks = f"{minimum}–{maximum} 个"
+            body.addWidget(label(f"子任务 {tasks}    ·    {limit}    ·    默认来源 {source}",
                                  "font-size:12px;color:#a6b8ce;", wrap=True))
 
     def _show_editor(self):

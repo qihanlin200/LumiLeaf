@@ -42,8 +42,16 @@ class PaperLibraryTests(WindowTestCase):
         self.assertEqual(self.window.paper['id'], other['id'])
         self.window.show(); self.app.processEvents()
         add_group = self.window.findChild(QPushButton, 'AddPaperGroup')
-        self.assertEqual(self.window.paper_search.height(), add_group.height())
-        self.assertEqual(self.window.paper_search.geometry().top(), add_group.geometry().top())
+        search = self.window.paper_search.geometry()
+        self.assertLess(add_group.geometry().bottom(), search.top())
+        self.assertEqual(search.right(), add_group.geometry().right())
+        self.assertEqual(self.window.list.active_group_id, group_id)
+        self.window.toggle_research()
+        self.app.processEvents()
+        research = self.window.research_workspace
+        self.assertEqual(search.height(), research.topic_search.height())
+        self.assertEqual(search.topLeft(), research.topic_search.pos())
+        self.assertEqual(add_group.height(), research.findChild(QPushButton, "ResearchNewTopic").height())
         self.assertFalse(self.errors)
 
     def test_ungrouped_header_exists_without_custom_groups_or_papers(self):
@@ -500,11 +508,48 @@ class PaperLibraryTests(WindowTestCase):
             self.assertEqual(window.list.item(0).data(GROUP_ID_ROLE), -1)
             self.assertIsNone(window.paper)
             self.assertIsNone(window.doc)
+            self.assertFalse(window.reading_panes)
+            self.assertEqual(window.reading_splitter.count(), 0)
             get_record.assert_not_called()
             window.list.setCurrentRow(window.row_for_paper(self.paper['id']))
             get_record.assert_called_once_with(self.paper['id'])
             self.assertIsNotNone(window.doc)
+            self.assertEqual(window.reading_splitter.count(), 3)
+            panes = window.reading_panes
+            window.show_reading_home()
+            window.set_view_mode(3)
+            self.assertIs(window.reading_panes, panes)
             window.close()
+
+    def test_large_library_mounts_only_visible_favorites_after_scroll_and_filter(self):
+        from PySide6.QtWidgets import QToolButton
+        from PySide6.QtTest import QTest
+
+        w = self.window
+        view = w.list
+        papers = [dict(id=str(i), title=f"Paper {i}", source="", group_id=None, favorite=False)
+                  for i in range(1000)]
+        with patch.object(self.library, "list_metadata", return_value=papers):
+            w.reload(reopen=False)
+            w.show()
+            QTest.qWait(30)
+            def mounted():
+                return [i for i in range(view.count()) if view.itemWidget(view.item(i)) is not None]
+
+            self.assertIn(1, mounted())
+            self.assertLess(len(mounted()), 50)
+            view.scrollToBottom()
+            QTest.qWait(30)
+            self.assertNotIn(1, mounted())
+            self.assertIn(1000, mounted())
+            self.assertLess(len(mounted()), 50)
+            w.paper_search.setText("Paper 999")
+            QTest.qWait(30)
+            self.assertEqual(mounted(), [1])
+            star = view.itemWidget(view.item(1)).findChild(QToolButton, "PaperFavoriteButton")
+            with patch.object(w, "toggle_favorite") as favorite:
+                star.click()
+                favorite.assert_called_once_with(papers[-1])
 
     def test_ctrl_and_shift_select_multiple_papers_for_one_drag(self):
         from PySide6.QtCore import QMimeData, QPointF, Qt

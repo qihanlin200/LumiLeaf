@@ -11,7 +11,25 @@ FLASH = dict(model="deepseek-flash", endpoint="https://api.deepseek.com/v1")
 
 
 class InferenceTests(TestCase):
-    def test_only_isolated_scope_can_disable_thinking(self):
+    def test_grounded_composition_keeps_analysis_review_and_overrides(self):
+        state = dict(mode="research", purpose="general", combined_reading=True,
+                     questions=[dict(status="足够", refs=[1])], reviews=[dict(decision="summarize")])
+        self.assertEqual(stage_config(FLASH, state, "writing")["thinking"], {"type": "disabled"})
+        for stage in ("plan", "decision", "audit"):
+            self.assertNotIn("thinking", stage_config(FLASH, state, stage))
+        for change in (dict(purpose="paper_review"), dict(gap="missing"), dict(questions=[]),
+                       dict(contract=dict(request="每千条平均耗时能否外推？")), dict(focus="费用"),
+                       dict(questions=[dict(status="足够", refs=[])]), dict(conflicts=[1]),
+                       dict(questions=[dict(status="不足", refs=[1])]), dict(review_read=True),
+                       dict(reviews=[]), dict(revision_count=1), dict(synthesis_steps=["design"]),
+                       dict(final_reviews=[{}]), dict(combined_reading=False)):
+            self.assertNotIn("thinking", stage_config(FLASH, dict(state, **change), "writing"))
+        config = dict(FLASH, stage_reasoning={"writing": "high"})
+        self.assertEqual(stage_config(config, state, "writing")["reasoning_effort"], "high")
+        for config in (dict(FLASH, model="other"), dict(FLASH, thinking=dict(type="enabled"))):
+            self.assertIs(stage_config(config, state, "writing"), config)
+
+    def test_unassessed_work_keeps_thinking(self):
         state = dict(purpose="apply")
         for stage in ("plan", "decision", "audit", "writing"):
             self.assertEqual(stage_config(FLASH, state, stage), dict(FLASH, reasoning_effort="low"))

@@ -183,6 +183,7 @@ class SettingsPageTests(WindowTestCase):
             next(b for b in panel.findChildren(QPushButton) if b.text() == '新增配置').click()
             panel.findChild(QLineEdit, 'ModelEndpoint').setText('https://example.org/v1')
             panel.findChild(QLineEdit, 'ModelName').setText('new-model')
+            panel.findChild(QSpinBox, 'ModelContextWindow').setValue(131072)
             panel.findChild(QLineEdit, 'ModelKey').setText('new-secret')
             panel.findChild(QLineEdit, 'ProfileName').setText('备用模型')
             navigation.setCurrentRow(0)
@@ -199,6 +200,8 @@ class SettingsPageTests(WindowTestCase):
         self.assertEqual(config['theme'], 'naruto')
         self.assertEqual(self.window.config['model'], 'new-model')
         self.assertNotIn('max_input_chars', config['profiles'][1])
+        self.assertEqual(config['profiles'][1]['context_window'], 131072)
+        self.assertNotIn('context_window', config['profiles'][0])
         self.assertEqual(saved_keys[self.window.config['key_account']], 'new-secret')
         self.assertNotIn('new-secret', str(config))
 
@@ -285,6 +288,8 @@ class SettingsPageTests(WindowTestCase):
         self.assertEqual(heading.charFormat().foreground().color().name(), theme_color(ACCENT))
         reopened = Window(self.library)
         try:
+            self.assertFalse(reopened.reading_panes)
+            reopened.set_view_mode(4)
             self.assertFalse(reopened.sage_card.isHidden())
         finally:
             reopened.close()

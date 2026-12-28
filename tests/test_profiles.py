@@ -43,6 +43,17 @@ class ProfileTests(unittest.TestCase):
         self.assertNotIn('max_input_chars', profiles[0])
         self.assertNotIn('max_input_chars', export_profiles({'profiles': profiles, 'active_id': profiles[0]['id']})['profiles'][0])
 
+    def test_window_survives_migration_and_portable_roundtrip(self):
+        config = normalize_profiles(dict(model="test", context_window=131072, max_output_tokens=8192))
+        document = export_profiles(config)
+        profiles, _, _ = import_profiles(document)
+        self.assertEqual(profiles[0]["context_window"], 131072)
+        self.assertEqual(profiles[0]["max_output_tokens"], 8192)
+        for value in (True, 0, -1, "long"):
+            document["profiles"][0]["context_window"] = value
+            with self.assertRaises(ValueError):
+                import_profiles(document)
+
     def test_import_rejects_invalid_file(self):
         profile = new_profile()
         document = export_profiles({'profiles': [profile], 'active_id': profile['id']})

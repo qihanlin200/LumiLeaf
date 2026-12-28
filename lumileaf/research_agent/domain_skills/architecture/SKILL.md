@@ -5,9 +5,6 @@ metadata:
   lumileaf-editor: stages
   lumileaf-id: architecture
   lumileaf-when: 课题主要讨论建筑设计、建造、空间规划或相关工程约束；纯软件架构问题不加载
-  lumileaf-min_tasks: '2'
-  lumileaf-max_tasks: '3'
-  lumileaf-max_supplements: '1'
   lumileaf-default_external_source: web
 ---
 

@@ -614,14 +614,16 @@ class StageEditor(QScrollArea):
         options = QWidget()
         row = QHBoxLayout(options)
         row.setContentsMargins(1, 0, 1, 4)
-        for key, title, default, low, high in (("min_tasks", "最少子任务", 2, 1, 5),
-                                                ("max_tasks", "最多子任务", 3, 1, 5),
-                                                ("max_supplements", "最多补查次数", 1, 0, 3)):
+        for key, title, default, low, high in (("min_tasks", "最少子任务", 1, 1, 2147483647),
+                                                ("max_tasks", "最多子任务", 0, 0, 2147483647),
+                                                ("max_supplements", "最多补查次数", -1, -1, 2147483647)):
             column = QVBoxLayout()
             column.addWidget(label(title, "color:#a6b8ce;font-size:12px;"))
             field = QSpinBox()
             field.setAccessibleName(title)
             field.setRange(low, high)
+            if key != "min_tasks":
+                field.setSpecialValueText("按通用设置")
             field.setValue(self.profile.get(key, default))
             self.settings[key] = field
             column.addWidget(field)
@@ -664,7 +666,11 @@ class StageEditor(QScrollArea):
                 self._reveal(self.fields[key])
                 raise ValueError(f"请填写「{STAGES[key]}」阶段的指令。")
         workflow = dict(self.profile, **{key: field.value() for key, field in self.settings.items()})
-        if workflow["min_tasks"] > workflow["max_tasks"]:
+        if not workflow["max_tasks"]:
+            del workflow["max_tasks"]
+        if workflow["max_supplements"] < 0:
+            del workflow["max_supplements"]
+        if "max_tasks" in workflow and workflow["min_tasks"] > workflow["max_tasks"]:
             self.advanced.setChecked(True)
             self.settings["max_tasks"].setFocus()
             raise ValueError("最少子任务不能多于最多子任务。")

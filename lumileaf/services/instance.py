@@ -7,18 +7,18 @@ import psutil
 
 def is_reader_process(process, project):
     try:
-        args = process.cmdline()
-        if "--codex" in args:
+        if process.pid == os.getpid():
             return False
         if getattr(sys, "frozen", False):
             if process.name() != Path(sys.executable).name: return False
-            return process.pid != os.getpid() and Path(process.exe()).resolve() == Path(sys.executable).resolve()
+            return ("--codex" not in process.cmdline()
+                    and Path(process.exe()).resolve() == Path(sys.executable).resolve())
         # Exact module invocation, not substring searches that can match editors/tests.
+        args = process.cmdline()
         module = any(args[i] == '-m' and args[i+1] in ('lumileaf', 'paperreader')
                      for i in range(1, len(args)-1))
-        executable = Path(process.exe()).name.lower()
-        return (process.pid != os.getpid() and module
-                and executable.startswith('python')
+        return (module and "--codex" not in args
+                and Path(process.exe()).name.lower().startswith('python')
                 and Path(process.cwd()).resolve() == Path(project).resolve())
     except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
         return False

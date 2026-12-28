@@ -90,7 +90,7 @@ def _get(url, query, headers, check):
                     break
                 data.extend(chunk)
                 if len(data) > MAX_BYTES or monotonic() > deadline:
-                    raise ToolError("响应超过 2 MiB 或读取超时")
+                    raise ToolError("响应超过 2 MiB 或读取超时，请分页或缩小查询范围")
             return response.status, bytes(data)
     except (OSError, HTTPException, UnicodeError, OverflowError):
         raise ToolError("HTTPS 请求失败，请检查域名、证书和网络") from None
@@ -148,25 +148,26 @@ def available(run, capabilities):
     return {k: a for k, a in capabilities.get("get_tools", {}).items() if k in policy.get("get_tools", [])}
 
 
-def describe(tools, question):
+def describe(tools, question, budget=None):
     """Only public metadata goes to the router. Keep addresses and secrets local."""
     query = set(terms(question))
 
     def relevance(entry):
-        matches = query.intersection(terms(entry.name + " " + entry.description[:120]))
+        matches = query.intersection(terms(entry.name + " " + entry.description))
         return entry.name.casefold() in question.casefold(), len(matches)
 
     summaries = []
-    size = 0
-    for entry in sorted(tools.values(), key=relevance, reverse=True)[:6]:
-        params = [dict(name=p["name"], type=p["type"], required=p["required"], meaning=p["description"][:50])
+    size = 2
+    for entry in sorted(tools.values(), key=relevance, reverse=True):
+        params = [dict(name=p["name"], type=p["type"], required=p["required"], meaning=p["description"])
                   for p in entry.operation["params"]]
-        data = json.dumps(dict(id=entry.id, name=entry.name, purpose=entry.description[:120], params=params),
+        data = json.dumps(dict(id=entry.id, name=entry.name, purpose=entry.description, params=params),
                           ensure_ascii=False)
-        if summaries and size + len(data) > 8000:
+        cost = len(data.encode()) + int(bool(summaries))
+        if budget is not None and size + cost > budget:
             continue
         summaries.append(data)
-        size += len(data)
+        size += cost
     return "[" + ",".join(summaries) + "]"
 
 
@@ -174,6 +175,20 @@ def retrieve(run, capabilities, limit, send):
     request = run["workflow"].get("openapi")
     if not request or run["workflow"].get("source") == "library":
         return None
+    rows = request if isinstance(request, list) else [request]
+    results = {}
+    from .policy import Exhausted
+    for row in rows:
+        try:
+            for entry in _retrieve_one(row, run, capabilities, limit, send):
+                results.setdefault(entry["id"], entry)
+        except Exhausted as exc:
+            send("trace", str(exc))
+            break
+    return list(results.values())
+
+
+def _retrieve_one(request, run, capabilities, limit, send):
     if not isinstance(request, dict) or not isinstance(request.get("id"), str):
         return []
     entry = available(run, capabilities).get(request["id"])
@@ -189,7 +204,7 @@ def retrieve(run, capabilities, limit, send):
     def dispatch():
         request_parts(entry.operation, values)
         limit.before_dispatch()
-        limit.allowance.charge("searches")
+        limit.allowance.charge("searches", channel=entry.id)
         send("trace", f"调用工具 · GET · {entry.name} · {urlsplit(entry.address).hostname}")
         result = invoke(entry, values, limit.before_dispatch)
         send("trace", f"工具结果 · {entry.name} · 返回 {len(result['text'])} 字符")

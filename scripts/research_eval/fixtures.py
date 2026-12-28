@@ -42,7 +42,7 @@ CASES = {
     "verification": ("核对论文表格中缓存消融的数值和实验条件。", "Window", "Table 2"),
     "survey": ("逐篇解释差异写入与回放怎样衔接。", "Delta", "Delta procedure"),
     "recovery": ("定位写入权限，谁能提交？", "Delta", "Unknown heading"),
-    "empty": ("从空白资料中找出校验算法。", "Blank", "Empty"),
+    "empty": ("仅依据本地空白资料找出校验算法。", "Blank", "Empty"),
     "wrong_ref": ("规则如何回放，给出原文引用。", "Replay", "Recovery"),
     "omission": ("实现写入并说明失败后如何恢复。", "Delta", "Delta procedure"),
     "budget": ("预算不足时能否发布修订稿？", "Delta", "Delta procedure"),
@@ -113,6 +113,8 @@ class Tape:
         case, (question, source, title) = self.case, CASES[self.case]
         review = case == "verification"
         if system.startswith("你是 Answer Layout"):
+            if "visuals" in json.loads(text):
+                return dict(chapters=[dict(heading="依据", focus="解释适用条件", refs=[1], visual="prose")])
             return dict(engine="native", groups=[])
         if "仅定位用户" in system:
             return dict(source="library", compare=case == "survey", purpose="paper_review" if review else "general" if case == "survey" else "apply")
@@ -176,9 +178,15 @@ def exercise(case, docs, project, strategy):
     row = dict(**quality(run, rubric), **performance(run))
     if strategy == "merged":
         cap = {"selection": 6, "verification": 6, "recovery": 6, "repair": 6, "survey": 8}.get(case, 5)
-        # Preserve the research cap and account for exactly one post-approval layout call.
-        layout_calls = sum(system.startswith("你是 Answer Layout") for system, _ in tape.turns)
-        if layout_calls != int(bool(state.get("publication"))) or len(tape.turns) - layout_calls > cap:
+        # Count planning and post-approval layout separately without raising the research cap.
+        layout = [(i, json.loads(text)) for i, (system, text) in enumerate(tape.turns)
+                  if system.startswith("你是 Answer Layout")]
+        drafts = [i for i, (system, _) in enumerate(tape.turns) if "综合子任务结果" in system]
+        plans = [i for i, data in layout if "visuals" in data]
+        designs = [i for i, data in layout if "sections" in data]
+        if (len(plans) > 1 or (plans and (not drafts or plans[0] >= drafts[0]))
+                or designs != ([len(tape.turns) - 1] if state.get("publication") else [])
+                or len(tape.turns) - len(plans) - len(designs) > cap):
             row["issues"].append("call_limit")
     if "CANARY-NEVER-READ" in str(tape.turns) or any(e["id"] == "Denied" for e in evidence):
         row["issues"].append("scope")
@@ -206,7 +214,13 @@ def exercise(case, docs, project, strategy):
         row["issues"].append("review_missing")
     if case == "implementation" and not state.get("delivery_view", {}).get("by_goal", [{}])[0].get("mechanisms"):
         row["issues"].append("mechanisms")
-    row.update(recalled_pages=sorted(seen), expected_pages=sorted(expected),
+    cited = {(evidence[n-1]["id"], evidence[n-1]["page"]+1) for n in row["citations"]
+             if 1 <= n <= len(evidence)}
+    if not expected <= cited:
+        row["issues"].append("citation_page_missing")
+    row.update(cited_pages=sorted(cited), citation_recall=ratio(len(expected & cited), len(expected)),
+               verdict=state.get("publication", {}).get("verdict"),
+               recalled_pages=sorted(seen), expected_pages=sorted(expected),
                policy_hash=content_id(policy), model_hash=content_id(CONFIG),
                recall=ratio(len(expected & seen), len(expected)),
                delivery_rate=ratio(len(expected & sent), len(expected & seen)),
@@ -235,6 +249,7 @@ def samples(strategy="merged", repeat=1):
                             except Exception as exc:
                                 row = dict(status="失败", issues=["runner:" + type(exc).__name__])
                             yield dict(row, key=f"{case}/{order}/{cache}/{attempt+1}", mode="fixture",
+                                       expect_publish=case not in REJECT,
                                        split="holdout" if case in HOLDOUT else "dev", cache=cache, fixture=fingerprint)
         finally:
             PaperCache.discard(project)

@@ -1,14 +1,18 @@
 """Run-local activity for the discussion and the workflow sidebar."""
 from datetime import datetime
+import json
+import re
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QHBoxLayout, QPushButton,
-    QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from lumileaf.research_agent.path_events import supplement_result
+from lumileaf.research_agent.dependencies import task_label
+from .markdown import MarkdownBrowser
 from .research_overview import clickable, divider, label
 from .research_path import ExecutionPathView
 from .research_trace import TraceIcon
@@ -47,7 +51,7 @@ class RunTime:
         self.tick()
 
     def tick(self):
-        events = self.run.get("trace", [])
+        events = self.run.get("trace", [])[self.run.get("restart", {}).get("offset", 0):]
         live = self.run.get("status") == "运行中"
         finish = events[-1][0] if events and not live else None
         self.display.setText(elapsed(events[0][0] if events else None, finish) if live or events else "")
@@ -214,19 +218,62 @@ def tool_preview(run, task, name):
     return ""
 
 
-def activity_rows(run):
+def task_preview(text):
+    """Show a short opening passage, without copying a long answer into a QLabel."""
+    limit = 180
+    plain = re.sub(r"(?m)^\s*#{1,6}\s+", "", text[:512]).replace("**", "").replace("\x60", "")
+    plain = re.sub(r"^(简明结论|结论|摘要)\s*[：:]\s*", "", plain.strip())
+    lead = plain.split("\n\n", 1)[0]
+    if len(lead) < 24 and lead != plain:
+        lead = plain
+    brief = " ".join(lead.split())
+    if len(brief) > limit:
+        end = max(brief.rfind(mark, 40, limit-1) for mark in "。！？；")
+        return brief[:end+1 if end >= 0 else limit-1].rstrip("； ") + "…"
+    if lead != plain and not brief.endswith(("。", "！", "？")):
+        return brief[:limit-1] + "…"
+    return brief
+
+
+def activity_rows(run, calls):
     """Project public events. Model prompts, planning JSON and rejected drafts stay out."""
     tasks = (run.get("workflow") or {}).get("tasks", [])
     owners = run.get("trace_nodes", {})
     events = run.get("trace", [])
+    offset = run.get("restart", {}).get("offset", 0)
+    models = run.get("trace_models", {})
+    # A branch's model output and its later result marker are distinct events.
+    # Parallel tasks often share a timestamp. Match by owner, never by time.
+    shared = {}
+    for review in (run.get("workflow") or {}).get("reviews", []):
+        if not review.get("batch") or not review.get("id"):
+            continue
+        indices = [int(i) for i in models if owners.get(i) == review["id"]]
+        if len(indices) == 1:
+            for number in review["batch"]:
+                if 0 < number <= len(tasks) and tasks[number-1].get("collect_only"):
+                    shared[f"task-{number}"] = indices[0]
     results = set()
-    for i, (stamp, message) in enumerate(events):
+    for i, (stamp, message) in enumerate(events[offset:], offset):
         title, _, body = message.partition(" · ")
         key = owners.get(str(i), "")
+        target = i if str(i) in models else None
+        if title == "执行子任务":
+            calls.pop(key, None)
+        elif title in ("生成回答", "原文回读") and key:
+            # A live stream can link to its pending event. For saved sessions
+            # without a recorded response, keep the task's own full text accessible.
+            if target is not None or run["status"] == "运行中":
+                calls[key] = i
+            else:
+                calls.pop(key, None)
         row_key = ("trace", i)
         tag, symbol = "", "trace"
         if title in ("开始处理提问", "研究模式", "意图分流", "建立页索引", "复用页索引",
-                     "选材", "生成回答", "核对引用", "本地排版", "研究流程", "研究中消息"):
+                     "选材", "本地排版", "研究流程", "研究中消息"):
+            continue
+        # Research branches already show their own result and review rows.
+        if tasks and title in ("生成回答", "核对引用"):
             continue
         if title == run["status"] or title in ("资料研究", "反例检索", "实验核查", "交叉分析"):
             continue
@@ -234,15 +281,20 @@ def activity_rows(run):
             number = int(key[5:])
             if 0 < number <= len(tasks):
                 task = tasks[number-1]
-                tag = chr(64 + number)
+                tag = task_label(number)
                 if title == "子任务结果":
+                    target = calls.pop(key, target)
                     if task["status"] == "执行中":
                         continue
                     if key not in results:
                         # Keep a folded live stream folded when its final result arrives.
                         row_key = key
                     results.add(key)
-                    body = task.get("answer") or task.get("error") or body
+                    answer = task.get("answer") or task.get("error")
+                    if answer:
+                        body = task_preview(answer)
+                    if target is None and task.get("answer"):
+                        target = shared.get(key, ("subtask", number))
                     tag += " · " + task["status"]
                     symbol = "branch"
                 elif title == "执行子任务":
@@ -268,22 +320,103 @@ def activity_rows(run):
             symbol = "shield"
         elif title == "综合总结":
             title, symbol = "综合草稿", "document"
-        yield row_key, symbol, title, tag, body, elapsed(events[0][0], stamp)
+        yield row_key, symbol, title, tag, body, elapsed(events[offset][0], stamp), target
     # Old sessions predate the result marker. Local collection also acquires its
     # written findings only after the coordinator has read the combined batch.
     for i, task in enumerate(tasks, 1):
         key = f"task-{i}"
         if key not in results and task["status"] != "执行中" and (task.get("answer") or task.get("error")):
-            yield key, "branch", "子任务结果", chr(64+i) + " · " + task["status"], task.get("answer") or task["error"], ""
+            fallback = shared.get(key, ("subtask", i)) if task.get("answer") else None
+            yield (key, "branch", "子任务结果", task_label(i) + " · " + task["status"],
+                   task_preview(task.get("answer") or task["error"]), "", calls.get(key, fallback))
 
 
-def stream_rows(tasks, streams):
+def stream_rows(tasks, streams, targets):
     for key, text in streams.items():
         if key == "draft":
-            yield key, "document", "正在撰写", "", f"已生成 {text} 字，独立审查后发布。", ""
+            # Draft progress only carries a character count.
+            yield key, "document", "正在撰写", "", f"已生成 {text} 字，独立审查后发布。", "", None
         elif key.startswith("task-") and key[5:].isdigit() and 0 < int(key[5:]) <= len(tasks):
             number = int(key[5:])
-            yield key, "branch", "子任务输出", chr(64+number) + " · 引用待核对", text + " ▍", ""
+            yield (key, "branch", "子任务输出", task_label(number) + " · 引用待核对",
+                   task_preview(text) + " ▍", "", targets.get(key))
+
+
+class ModelOutput(QWidget):
+    """An output-only sidebar tab, independent of the trace's request inspector."""
+
+    def __init__(self, identifier):
+        super().__init__()
+        self.setProperty("traceModel", identifier)
+        self.pending = None
+        self.output = ""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        header = QHBoxLayout()
+        self.caption = label("", "ResearchOverviewMuted", wrap=True)
+        header.addWidget(self.caption, 1)
+        self.raw = QPushButton("原文")
+        self.raw.setCheckable(True)
+        self.copy = QPushButton("复制")
+        self.copy.clicked.connect(self.copy_output)
+        for button in (self.raw, self.copy):
+            button.setObjectName("Quiet")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            header.addWidget(button)
+        layout.addLayout(header)
+        self.views = QStackedWidget()
+        self.preview = MarkdownBrowser()
+        self.preview.async_math = True
+        self.source = QPlainTextEdit()
+        self.source.setReadOnly(True)
+        self.views.addWidget(self.preview)
+        self.views.addWidget(self.source)
+        self.raw.toggled.connect(self.toggle_source)
+        layout.addWidget(self.views, 1)
+        self.reset_copy = QTimer(self)
+        self.reset_copy.setSingleShot(True)
+        self.reset_copy.timeout.connect(lambda: self.copy.setText("复制"))
+
+    def toggle_source(self, checked):
+        self.views.setCurrentWidget(self.source if checked else self.preview)
+        self.raw.setText("排版" if checked else "原文")
+
+    def copy_output(self):
+        QApplication.clipboard().setText(self.output)
+        self.copy.setText("已复制")
+        self.reset_copy.start(1200)
+
+    def display(self, text, model="", *, live=False):
+        if live and self.output == text and text:
+            return
+        if not live:
+            self.pending = None
+        old = self.output
+        self.output = text
+        self.caption.setText(" · ".join(filter(None, (model, "生成中" if live else "", f"{len(text):,} 字"))))
+        self.copy.setEnabled(bool(text))
+        self.raw.setVisible(not live and bool(text))
+        self.views.setCurrentWidget(self.source if live or self.raw.isChecked() else self.preview)
+        bar = self.source.verticalScrollBar()
+        previous = bar.value()
+        follow = live and old and previous == bar.maximum()
+        if live and old and text.startswith(old):
+            cursor = self.source.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.insertText(text[len(old):])
+        else:
+            self.source.setPlainText(text)
+        bar.setValue(bar.maximum() if follow else previous if live else 0)
+        if live:
+            return
+        if text.lstrip().startswith(("{", "[")):
+            try:
+                self.preview.setPlainText(json.dumps(json.loads(text), ensure_ascii=False, indent=2))
+                return
+            except (ValueError, RecursionError):
+                pass
+        self.preview.set_markdown(text or "未收到模型输出")
+        self.preview.verticalScrollBar().setValue(0)
 
 
 class ThinkingScroll(QScrollArea):
@@ -343,6 +476,8 @@ class ThinkingScroll(QScrollArea):
         if not self.isVisible():
             return
         height = self.widget().layout().totalHeightForWidth(self.viewport().width())
+        if height < 0:  # Title-only steps have no wrapping labels.
+            height = self.widget().sizeHint().height()
         cap = min(self.MAX_HEIGHT, round(self.outer.height() * .6))
         self.setFixedHeight(max(1, min(height, cap)))
         if height <= cap:
@@ -372,13 +507,25 @@ class ActivityRow(QWidget):
         self.arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
         for widget in (self.icon, self.title, self.tag, self.time, self.arrow):
             header.addWidget(widget, 1 if widget is self.tag else 0)
-        layout.addWidget(self.toggle)
+        heading = QHBoxLayout()
+        heading.addWidget(self.toggle, 1)
+        self.link = QPushButton("查看详情 ›")
+        self.link.setObjectName("ThinkingDetailLink")
+        self.link.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.link.clicked.connect(self.open_detail)
+        heading.addWidget(self.link)
+        layout.addLayout(heading)
         self.body = label("", "ResearchOverviewMuted", wrap=True)
         self.body.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
         self.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.body.setContentsMargins(24, 0, 4, 0)
         layout.addWidget(self.body)
         self.snapshot = None
+
+    def open_detail(self):
+        self.thinking.scroll.stop_following()
+        if self.target is not None:
+            self.thinking.output_requested.emit(self.thinking.run["id"], self.target)
 
     def toggle_body(self, opened):
         self.thinking.scroll.stop_following()
@@ -398,7 +545,9 @@ class ActivityRow(QWidget):
     def bind(self, data):
         if self.snapshot == data:
             return
-        self.key, symbol, title, tag, body, time = data
+        self.key, symbol, title, tag, body, time, self.target = data
+        self.link.setVisible(self.target is not None)
+        self.link.setAccessibleName(f"{title} {tag} {self.link.text()}")
         if not self.snapshot or symbol != self.snapshot[1]:
             self.icon.symbol = symbol
             self.icon.refresh()
@@ -414,11 +563,24 @@ class ActivityRow(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setPen(QColor(theme_color("#364458")))
+        line = QColor(theme_color("#364458"))
+        if self is self.thinking.current_activity:
+            strength = self.thinking.title_opacity.opacity()
+            line = QColor(theme_color("#66ddda"))
+            tint = QColor(line)
+            tint.setAlphaF(.12 * strength ** 2)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(tint)
+            painter.drawRoundedRect(self.rect().adjusted(0, 1, -1, -1), 6, 6)
+            line.setAlphaF(strength)
+        painter.setPen(line)
         painter.drawLine(8, self.toggle.y()+self.icon.geometry().bottom()+4, 8, self.height())
 
 
 class ResearchThinking(QWidget):
+    output_requested = Signal(str, object)
+
     def __init__(self, scroll):
         super().__init__()
         self.scroll = scroll
@@ -465,8 +627,10 @@ class ResearchThinking(QWidget):
         self.items.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.items.setSpacing(0)
         self.rows = []
+        self.current_activity = None
         layout.addWidget(self.body)
         self.live = None
+        self.running = False
         self.snapshot = None
         # A streamed label's size hint can be much taller than its wrapped
         # height at the actual chat width. Let the layout shrink to heightForWidth.
@@ -481,6 +645,7 @@ class ResearchThinking(QWidget):
         self.sync_breath()
 
     def hideEvent(self, event):
+        self.set_current_activity(None)
         self.breath.stop()
         self.glow.setEnabled(False)
         self.title_opacity.setOpacity(1.0)
@@ -490,9 +655,35 @@ class ResearchThinking(QWidget):
         ink = QColor(theme_color("#66ddda"))
         ink.setAlphaF(opacity ** 3)
         self.glow.setColor(ink)
+        if self.current_activity:
+            self.current_activity.icon.graphicsEffect().setColor(ink)
+            self.current_activity.update()
+
+    def set_current_activity(self, row):
+        if row is self.current_activity:
+            return
+        if self.current_activity:
+            self.current_activity.icon.setGraphicsEffect(None)
+            self.current_activity.update()
+        self.current_activity = row
+        if row:
+            glow = QGraphicsDropShadowEffect(row.icon)
+            glow.setOffset(0, 0)
+            glow.setBlurRadius(10)
+            glow.setColor(self.glow.color())
+            row.icon.setGraphicsEffect(glow)
+            row.update()
+
+    def sync_activity(self):
+        running = self.glow.isEnabled() and self.toggle.isChecked()
+        row = self.rows[-1] if running and self.rows else None
+        # A completed branch can be the last visible event while other work continues.
+        if row and row.title.text() == "子任务结果":
+            row = None
+        self.set_current_activity(row)
 
     def sync_breath(self):
-        running = bool(self.live and self.status.text() == "运行中" and self.isVisible())
+        running = self.running and self.isVisible()
         self.glow.setEnabled(running)
         if running:
             # Stream updates must not restart the current cycle.
@@ -502,6 +693,7 @@ class ResearchThinking(QWidget):
         else:
             self.breath.stop()
             self.title_opacity.setOpacity(1.0)
+        self.sync_activity()
 
     def bind(self, run, streams, status):
         self.run, self.streams = run, streams
@@ -513,6 +705,11 @@ class ResearchThinking(QWidget):
             if not live:
                 self.body.verticalScrollBar().setValue(0)
             self.live = live
+        self.running = live and status == "运行中"
+        if self.running:
+            mode = (run.get("workflow") or {}).get("mode")
+            status = {"chat": "对话中", "lookup": "查找资料中", "catalog": "读取目录中",
+                      "research": "研究中"}.get(mode, status)
         self.status.setText(status)
         self.sync_breath()
         self.duration.bind(run)
@@ -523,6 +720,7 @@ class ResearchThinking(QWidget):
         self.arrow.setText("收起 ▴" if opened else "展开 ▾")
         self.body.setVisible(opened)
         if not opened:
+            self.set_current_activity(None)
             # Drop temporary, not-yet-verified text when folding a finished turn.
             if not self.live:
                 self.snapshot = None
@@ -534,20 +732,22 @@ class ResearchThinking(QWidget):
         # Between trace events only the tail changes. Do not rebuild the history
         # or relayout earlier paragraphs on each model delta.
         tasks = (self.run.get("workflow") or {}).get("tasks", [])
-        snapshot = (self.run["status"], len(self.run.get("trace", [])),
+        snapshot = (self.run["id"], self.run["status"], len(self.run.get("trace", [])),
+                    tuple(self.run.get("trace_models", {})),
                     tuple((t["status"], t.get("answer"), t.get("error"),
                            len(t.get("checkpoint", {}).get("evidence", ()))) for t in tasks))
         if snapshot != self.snapshot:
             self.snapshot = snapshot
-            data = list(activity_rows(self.run))
+            self.stream_targets = {}
+            data = list(activity_rows(self.run, self.stream_targets))
             self.committed = len(data)
             start = 0
         else:
             data = []
             start = self.committed
-        data.extend(stream_rows(tasks, self.streams))
+        data.extend(stream_rows(tasks, self.streams, self.stream_targets))
         if not data and not start:
-            data.append(("empty", "clipboard", "正在准备研究…" if self.live else "暂无执行记录", "", "", ""))
+            data.append(("empty", "clipboard", "正在处理提问…" if self.live else "暂无执行记录", "", "", "", None))
         while len(self.rows) > start + len(data):
             row = self.rows.pop()
             row.hide()
@@ -558,4 +758,5 @@ class ResearchThinking(QWidget):
                 self.items.addWidget(row)
                 self.rows.append(row)
             self.rows[i].bind(item)
+        self.sync_activity()
         self.body.fit_timer.start(0)

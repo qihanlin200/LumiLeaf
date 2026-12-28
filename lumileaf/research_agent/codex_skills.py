@@ -59,7 +59,7 @@ def mentions(question, candidates, allowed):
         return []
     choices = "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
     matches = re.findall(r"(?<![a-zA-Z0-9_$])\$(" + choices + r")(?![a-zA-Z0-9_$-])", question)
-    return list(dict.fromkeys(names[name] for name in matches))[:2]
+    return list(dict.fromkeys(names[name] for name in matches))
 
 
 def identifier(folder):

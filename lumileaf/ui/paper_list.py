@@ -3,16 +3,14 @@ import json
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QMimeData, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QDrag, QIcon, QPainter, QPalette, QPen
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QCursor, QDrag, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QListWidget, QListWidgetItem, QStyle,
-    QStyleOptionViewItem, QToolButton, QWidget,
+    QStyledItemDelegate, QToolButton, QWidget,
 )
 
-
-from lumileaf.ui.row_hover import RowHoverDelegate
-from lumileaf.ui.work_rail import menu_symbol_icon
+from lumileaf.ui.sidebar import paint_entry, paint_folder, row_height
 
 
 _STAR_SIZE = QSize(30, 26)
@@ -20,41 +18,48 @@ _STAR_MARGIN = 4
 
 PAPER_ID_ROLE = Qt.ItemDataRole.UserRole
 GROUP_ID_ROLE = Qt.ItemDataRole.UserRole + 1
+GROUP_INFO_ROLE = Qt.ItemDataRole.UserRole + 2
+FAVORITE_ROLE = Qt.ItemDataRole.UserRole + 3
 PAPER_MIME = 'application/x-lumileaf-paper-ids'
 GROUP_MIME = 'application/x-lumileaf-group-id'
 MACOS = sys.platform == 'darwin'
 
 
-class PaperRowDelegate(RowHoverDelegate):
+class PaperRowDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
-        size = super().sizeHint(option, index)
-        size.setWidth(self.parent().viewport().width())
-        return size
+        folder = index.data(GROUP_ID_ROLE) is not None
+        return QSize(self.parent().viewport().width(), row_height(folder))
+
+    def updateEditorGeometry(self, editor, option, index):
+        # The star is anchored to the full row, independent of the title length.
+        editor.setGeometry(option.rect)
 
     def paint(self, painter, option, index):
         view = self.parent()
-        row = QStyleOptionViewItem(option)
-        self.initStyleOption(row, index)
-        style = view.style()
-        if index.data(GROUP_ID_ROLE) is not None:
-            row.palette.setColor(QPalette.ColorRole.Text, row.palette.link().color())
-            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, row, painter, view)
+        rect = QRectF(option.rect)
+        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        group_id = index.data(GROUP_ID_ROLE)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setFont(view.font())
+        if group_id is not None:
+            name, count, expanded = index.data(GROUP_INFO_ROLE)
+            paint_folder(painter, rect, name, count, expanded=expanded,
+                         active=group_id == view.active_group_id, hover=hover)
             if index.row() == view.drop_target_row:
-                painter.save()
-                painter.setPen(QPen(row.palette.link().color(), 3 if view.drop_target_kind == 'group' else 2))
-                if view.drop_target_kind == 'group':
-                    y = row.rect.bottom() - 1 if view.drop_after else row.rect.top() + 1
-                    painter.drawLine(row.rect.left() + 5, y, row.rect.right() - 5, y)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                moving_group = view.drop_target_kind == 'group'
+                painter.setPen(QPen(option.palette.link().color(), 3 if moving_group else 2))
+                if moving_group:
+                    y = option.rect.bottom() - 1 if view.drop_after else option.rect.top() + 1
+                    painter.drawLine(option.rect.left() + 5, y, option.rect.right() - 5, y)
                 else:
-                    painter.drawRoundedRect(row.rect.adjusted(1, 1, -2, -2), 5, 5)
-                painter.restore()
-            return
-        row.state &= ~QStyle.StateFlag.State_MouseOver
-        text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, row, view)
-        title_width = max(0, text_rect.width() - _STAR_SIZE.width() - 2 * _STAR_MARGIN)
-        row.text = row.fontMetrics.elidedText(row.text, Qt.TextElideMode.ElideRight, title_width)
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, row, painter, view)
-        self.paint_highlight(painter, row, index)
+                    painter.drawRoundedRect(option.rect.adjusted(1, 1, -2, -2), 5, 5)
+        else:
+            selected = bool(option.state & QStyle.StateFlag.State_Selected)
+            paint_entry(painter, rect, index.data(), selected=selected, hover=hover,
+                        trailing=_STAR_SIZE.width() + _STAR_MARGIN)
+        painter.restore()
 
 
 class PaperList(QListWidget):
@@ -65,17 +70,18 @@ class PaperList(QListWidget):
     def __init__(self):
         super().__init__()
         assets = Path(__file__).resolve().parent.parent / "assets"
-        self.document_icon = QIcon(str(assets / "paper-file.svg"))
-        self.paper_icon = self.document_icon
+        self.active_group_id = None
         self.favorite_icon = QIcon(str(assets / "favorite-star.svg"))
         self.outline_icon = QIcon(str(assets / "favorite-outline.svg"))
         self.setObjectName("PaperList")
-        self.setIconSize(QSize(15, 15))
+        self.setMouseTracking(True)
+        self.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.setItemDelegate(PaperRowDelegate(self))
         self.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self._visible_paper_ids = set()
         self._visible_group_ids = set()
+        self._favorite_rows = set()
         self._drag_origin = None
         self._group_press_pos = None
         self._group_dragged = False
@@ -202,6 +208,7 @@ class PaperList(QListWidget):
         return group_id if group_id in self._visible_group_ids else None
 
     def clear(self):
+        self._favorite_rows.clear()
         super().clear()
         self._visible_paper_ids.clear()
         self._visible_group_ids.clear()
@@ -332,33 +339,51 @@ class PaperList(QListWidget):
 
     def add_group(self, name, group_id, count, pinned=False, collapsed=False):
         marker = '▸' if collapsed else '▾'
-        title = f"{marker}  {'↑  ' if pinned else ''}{name}  ({count})"
+        label = ("↑  " if pinned else "") + name
+        title = f"{marker}  {label}  ({count})"
         item = QListWidgetItem(title)
         item.setData(GROUP_ID_ROLE, group_id)
+        item.setData(GROUP_INFO_ROLE, (label, count, not collapsed))
         item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-        font = item.font(); font.setBold(True); item.setFont(font)
         item.setToolTip(f"点击{'展开' if collapsed else '收起'}；右击管理分组：{name}" if group_id != -1
                         else f"点击{'展开' if collapsed else '收起'}未分组论文")
         self.addItem(item)
         if group_id != -1:
             self._visible_group_ids.add(group_id)
 
-    def refresh_paper_icons(self, theme):
-        icon = menu_symbol_icon("paper") if theme == "naruto" else self.document_icon
-        self.paper_icon = icon
-        for row in range(self.count()):
-            item = self.item(row)
-            if item.data(PAPER_ID_ROLE):
-                item.setIcon(icon)
+    def set_active_paper(self, metadata):
+        self.active_group_id = (metadata["group_id"] or -1) if metadata else None
+        self.viewport().update()
 
     def add_paper(self, title, favorite, identifier=None):
-        item = QListWidgetItem(self.paper_icon, " ".join(title.split()))
+        item = QListWidgetItem(" ".join(title.split()))
         item.setData(PAPER_ID_ROLE, identifier)
+        item.setData(FAVORITE_ROLE, favorite)
         item.setToolTip(title)
         self.addItem(item)
         if identifier:
             self._visible_paper_ids.add(identifier)
 
+    def paintEvent(self, event):
+        # Mount native controls only for the viewport, even after a large scroll jump.
+        first = self.indexAt(QPoint(0, 0)).row()
+        visible = set()
+        if first >= 0:
+            for row in range(first, self.count()):
+                item = self.item(row)
+                if self.visualItemRect(item).top() >= self.viewport().height():
+                    break
+                if item.data(GROUP_ID_ROLE) is None:
+                    visible.add(row)
+        for row in self._favorite_rows - visible:
+            self.removeItemWidget(self.item(row))
+        for row in visible - self._favorite_rows:
+            self._add_favorite_button(self.item(row))
+        self._favorite_rows = visible
+        super().paintEvent(event)
+
+    def _add_favorite_button(self, item):
+        favorite = item.data(FAVORITE_ROLE)
         # Keep the title and selection painted by the list. Only the trailing
         # button owns mouse input, so clicking it cannot select or open a row.
         row_widget = QWidget()
@@ -372,7 +397,7 @@ class PaperList(QListWidget):
         star.setIcon(self.favorite_icon if favorite else self.outline_icon)
         action = "取消收藏" if favorite else "收藏论文"
         star.setToolTip(action)
-        star.setAccessibleName(f"{action}：{title}")
+        star.setAccessibleName(f"{action}：{item.text()}")
         star.setCursor(Qt.CursorShape.PointingHandCursor)
         star.clicked.connect(lambda: self.request_favorite(item))
         layout.addWidget(star)

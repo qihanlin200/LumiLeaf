@@ -42,10 +42,14 @@ def _excerpts(chart):
         arrow = '<span class="pr-arrow" aria-hidden="true">→</span>' if kind == "decision" and detail else ""
         date = f'<span class="pr-date">{escape(item["date"])}</span>' if "date" in item else ""
         description = f'<span class="pr-detail">{escape(detail)}</span>' if detail else ""
+        more = ""
+        if len(detail) > 120:
+            more = f'<details><summary>展开完整说明</summary>{description}</details>'
+            description = arrow = ""
         items.append(
             f'<li><a href="#pr-b{target}" data-ref="pr-b{target}">{mark}<b>{date}{escape(label)}</b>{arrow}'
             f'{description}'
-            f'<span class="pr-jump" aria-label="定位原文第 {target} 段">↗</span></a></li>')
+            f'<span class="pr-jump" aria-label="定位原文第 {target} 段">↗</span></a>{more}</li>')
     return f'<ol class="pr-{kind}">{"".join(items)}</ol>'
 
 
@@ -55,7 +59,10 @@ def _dots(chart):
     start, end = min(values, key=float), max(values, key=float)
     # A dot encodes position, not length. Include both endpoints in the key.
     if float(start) == float(end):
-        start = "0"
+        if float(start) < 0:
+            end = "0"
+        else:
+            start = "0"
     low, high = float(start), float(end)
     axis = f'<div class="pr-scale"><span>{escape(start)}{unit}</span><span>{escape(end)}{unit}</span></div>'
     marks = []
@@ -68,7 +75,9 @@ def _dots(chart):
 
 def _trend(chart):
     rows, unit = chart["rows"], escape(chart["unit"])
-    peak = max(float(v) for _, v in rows)
+    peak = max(0, max(float(v) for _, v in rows))
+    low = min(0, min(float(v) for _, v in rows))
+    baseline = 176 + low / (peak - low) * 134
     step = max(90, 10 * (len(unit) + max(len(value) for _, value in rows)) + 14)
     width = max(560, len(rows) * step)
     compact = (len(rows) <= 6 and all(len(name) <= 3 and len(value + unit) <= 5 for name, value in rows))
@@ -76,7 +85,7 @@ def _trend(chart):
     points, labels = [], []
     for i, (name, value) in enumerate(rows):
         x = step / 2 + i * (width - step) / (len(rows) - 1)
-        y = 176 - float(value) / peak * 134
+        y = 176 - (float(value) - low) / (peak - low) * 134
         points.append(f"{x:.2f},{y:.2f}")
         # The original table remains directly accessible, including long labels.
         label = name if len(name) <= 6 else name[:5] + "…"
@@ -86,7 +95,7 @@ def _trend(chart):
                       f'<text x="{x:.2f}" y="202">{escape(label)}</text></g>')
     return (f'<div class="pr-plot"><svg class="pr-trend" viewBox="0 0 {width} 218" role="img" '
             f'aria-label="{escape(chart["title"])}" style="min-width:{minimum}px" data-compact="{int(compact)}">'
-            f'<path d="M24 176H{width-24}"/><text x="12" y="180">0</text>'
+            f'<path d="M24 {baseline:g}H{width-24}"/><text x="12" y="{baseline+4:g}">0</text>'
             f'<polyline points="{" ".join(points)}"/>{"".join(labels)}</svg></div>')
 
 

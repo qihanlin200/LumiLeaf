@@ -1,15 +1,15 @@
 """Let the principal agent update its questions and select the next bounded action."""
 import json
 
-from ..context_capacity import request_with_evidence
+from ..context_capacity import input_capacity, byte_size, request_with_evidence
 from ..synthesis import collect_solutions
 from ..catalog import catalog_window
-from ..delivery import paper_only, purpose, purpose_prompt
+from ..delivery import measurement_scope, paper_only, purpose, purpose_prompt
 from ..inquiry import DECISION_GUIDE, decision_guide, describe, apply_updates, incorporate, accept_focus, reading_guide
 from ..operations import json_object
 from ..paper_reading import navigation, reading_requests
 from ..materials import ranked_candidates
-from ..decisions import (advance, can_branch, decision_delta, decision_inputs, fits, followup, remaining_calls,
+from ..decisions import (delivery_calls, advance, can_branch, decision_delta, decision_inputs, fits, followup, remaining_calls,
                          supplement_budget, update_findings)
 from ..evidence_context import local_batch, local_context, commit_findings
 from ..evidence_context import citations, evidence_number, evidence_view, findings, review_claims, visible_citations
@@ -31,8 +31,8 @@ def newly_needed(state, previous, review, evidence):
             candidates = [evidence[n-1] for n in missing]
             ranked = ranked_candidates(candidates, previous["gap"] + " " + task.get("query", ""),
                                        prefer_methods=purpose(state) == "apply")
-            first.extend(missing[n-1] for n in ranked[:2])
-    return list(dict.fromkeys(first))[:12]
+            first.extend(missing[n-1] for n in ranked)
+    return list(dict.fromkeys(first))
 
 
 def missed_documents(tasks, window, evidence):
@@ -56,6 +56,11 @@ def decision_instruction(state, run, *, collected, pending, budget, broaden, pdf
     """Describe only actions that the scheduler can actually take this turn."""
     parts = [DECISION_GUIDE, purpose_prompt(state), decision_guide(state),
              reading_guide(state, run.get("question", "")), run.get("domain_evaluate_prompt", "")]
+    parts.append("发现只写决定结论的条件、证据和缺口，避免抄录长段原文或预写报告。"
+                 "需要换算时在发现中给出核对过的算式、单位、分母和适用范围。")
+    scope = measurement_scope(run.get("question")) or measurement_scope(state.get("focus"))
+    if scope:
+        parts.append(scope)
     if collected:
         parts.extend(("本地任务只取材，请直接读原文，跨来源归纳到对应问题。",
                       run.get("domain_draft_prompt", "")))
@@ -139,9 +144,19 @@ def evaluate_node(_, *, state, evidence, call, emit, run=None, sources=(), limit
                if t.get("status") == "待执行"]
     # One decision here and one more after the read, then writing and independent review.
     budget = supplement_budget(state, run)
-    if state.get("closing") or state.get("no_gain", 0) >= 2 or remaining_calls(limit) < 4:
+    if ("missed_sources" in state and state.get("no_gain")
+            and {s["id"] for s in sources}.difference(state["missed_sources"])):
+        state["no_gain"] = 0
+        state.pop("missed_sources")
+        emit("trace", "发现新授权来源 · 可改换路径补查")
+    if state.get("closing") or state.get("no_gain", 0) >= 2 or not fits(limit, delivery_calls(limit) + 2):
         budget = 0
-    window = catalog_window(sources, run.get("question", "")) if budget else []
+    capacity = input_capacity(model_config)
+    material_size = sum(byte_size(evidence[n-1].get("text", "")) for n in visible)
+    room = None if capacity is None else max(capacity - material_size, capacity // (2 + len(visible)))
+    if room is not None:
+        room = max(0, room - byte_size(run.get("question", ""))) // 2
+    window = catalog_window(sources, run.get("question", ""), budget=room) if budget else []
     broaden = bool(window and can_branch(tasks, run) and any(t.get("status") == "已完成" for t in tasks))
     catalog = [(i, s["title"]) for i, s in window] if broaden else []
     pdf = any(evidence[n-1].get("kind") == "paper" for n in visible)
@@ -152,7 +167,7 @@ def evaluate_node(_, *, state, evidence, call, emit, run=None, sources=(), limit
             catalog = [(i, s["title"]) for i, s in window if i in choices]
         hints = navigation([(i, s) for i, s in window if i in choices],
                            limit.before_dispatch if limit else lambda: None, run.get("question", ""),
-                           cache=getattr(limit, "papers", None))
+                           budget=room, cache=getattr(limit, "papers", None))
         omissions.append(("首次未命中，可重定位的任务编号及其资料序号", missed, hints))
     if state.get("missed_query"):
         omissions.append(("补查无新增依据，仅当有不同路径时继续", state["missed_query"]))
@@ -190,18 +205,20 @@ def evaluate_node(_, *, state, evidence, call, emit, run=None, sources=(), limit
         remaining = set(view["visible"])
         batches = []
         while True:
-            raw, batch = request_with_evidence(model_config, prepare, call, emit)
+            raw, batch = request_with_evidence(
+                model_config, prepare, call, emit,
+                originals=evidence if state.get("combined_reading") and not audit else None)
             result = json_object(raw)
             batches.append((result, batch))
             remaining.difference_update(batch["visible"])
-            if (not remaining or state.get("closing") or not fits(limit, 3)
+            if (not remaining or state.get("closing") or not fits(limit, delivery_calls(limit) + 1)
                     or (limit and limit.focus() != focus)):
                 break
             emit("trace", f"分批研读 · 继续读取余下 {len(remaining)} 段原文")
         if not limit or limit.focus() == focus:
             break
         emit("trace", "重点已改变 · 丢弃旧决策，按最新要求重新判断")
-        if remaining_calls(limit) < 3:
+        if remaining_calls(limit) <= delivery_calls(limit):
             accept_focus(state, limit.focus(), emit)
             state["stop_reason"] = "重点已更新，余量仅够成文与审查"
             return {"route": "summarize"}
@@ -309,7 +326,7 @@ def evaluate_node(_, *, state, evidence, call, emit, run=None, sources=(), limit
     if audit and not query and not claims and not question_gap and not pending:
         state["stop_reason"] = "缺少逐项核验记录"
     action = followup(state, run, result, target, gap, query, emit, sources=sources,
-                      limit=limit, request=request)
+                      limit=limit, request=request, window=window)
     review["decision"] = action
     review["inputs"] = decision_inputs(state, run, evidence, view)
     if action == "continue":

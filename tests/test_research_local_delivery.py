@@ -56,14 +56,16 @@ class PageCitationTests(TestCase):
         self.assertEqual(task["answer"], "验证p.6【E2】")
         self.assertEqual(task["cited"], [2])
 
-    def test_bad_page_in_any_replacement_rolls_back_all_edits(self):
+    def test_bad_page_preserves_other_edits_without_publishing(self):
         state = dict(draft_blocks=["一", "只读", "三"], contract={},
                      issue_ledger=[dict(id=str(i), block=i, status="待修订") for i in (1, 3)])
-        original = deepcopy(state)
         for ref in ("【E1，p.7】", "【E2，p.6】", "【E1，p.6 其他】"):
+            attempt = deepcopy(state)
             call = Mock(return_value=json.dumps(dict(replacements=["甲【E1，p.6】", "丙" + ref])))
-            self.assertIsNone(patch_draft(state, "", {1}, call, evidence=[self.paper, self.paper]))
-            self.assertEqual(state, original)
+            self.assertIsNone(patch_draft(attempt, "", {1}, call, evidence=[self.paper, self.paper]))
+            self.assertEqual(attempt["draft_blocks"], ["甲p.6【E1】", "只读", "三"])
+            self.assertIn("页码", attempt["revision_history"][0]["failed"]["B3"])
+            self.assertNotIn("approval", attempt)
         call = Mock(return_value=json.dumps(dict(replacements=["甲【E1，p.6】", "丙【E1】"])))
         self.assertEqual(patch_draft(state, "", {1}, call, evidence=[self.paper]), "甲p.6【E1】\n\n只读\n\n丙【E1】")
 

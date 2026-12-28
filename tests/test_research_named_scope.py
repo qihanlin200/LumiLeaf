@@ -24,6 +24,22 @@ class NamedScopeTests(unittest.TestCase):
         self.assertEqual(regular.call_count + quick.call_count, 1)
         return state["documents"], quick.called, (quick if quick.called else regular).call_args.args[1]
 
+    def test_conditional_choice_keeps_source_scope_and_explicit_critique(self):
+        for question, purpose in (("只看本地。预算有限，选哪种方法？还有什么依据不足？", "apply"),
+                                  ("只看本地。预算有限，选哪种？核查论文实验可靠性。", "paper_review"),
+                                  ("只看本地。假设没有消融，作者论证是否成立？", "paper_review"),
+                                  ("预算有限，选哪一个？", "paper_review")):
+            with self.subTest(question=question):
+                state = {}
+                model = Mock(return_value=json.dumps(dict(source="library", purpose="paper_review",
+                                                          documents=[1, 2], compare=False)))
+                with patch("lumileaf.research_agent.nodes.intent.discover_domain_skills", return_value={}):
+                    intent_node({}, run=dict(question=question, force_research=True),
+                                state=state, sources=self.sources, emit=Mock(), publish=Mock(),
+                                call=model, local_scope=model)
+                self.assertEqual(state["purpose"], purpose)
+                self.assertEqual(state["documents"], ["wind", "weather"])
+
     def test_combination_recovers_missed_unique_initials_in_one_call(self):
         question = "把 WFA 的插值方法和 WeatherNet 的误差分析组合起来。仅使用提供的 3 篇 PDF。"
         ids, quick, prompt = self.resolve(question, [2])

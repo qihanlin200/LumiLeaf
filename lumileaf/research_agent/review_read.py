@@ -19,7 +19,7 @@ def readable_sources(state, run, limit, sources, evidence, originals):
     cap = min(run["policy"]["max_supplements"],
               run.get("workflow_profile", {}).get("max_supplements", 1))
     if (not repair_available(state, run, limit) or state.get("review_read_used")
-            or state.get("supplement_count", 0) >= cap):
+            or not cap):
         return {}
     local = {s["id"]: s for s in sources if s["kind"] in ("paper", "text")}
     readable = {}
@@ -47,6 +47,13 @@ def return_to_source(read, state, run, limit, sources, evidence, originals, emit
     if ref not in allowed:
         return "补读对象不在本轮可用原文内，或已达补读上限。"
     source = allowed[ref]
+    refs = read.get("refs", [])
+    if not isinstance(refs, list) or any(type(evidence_number(n)) is not int or evidence_number(n) not in allowed for n in refs):
+        return "补读范围含未经授权的原文。"
+    targets = list(dict.fromkeys([ref, *(evidence_number(n) for n in refs)]))
+    selected = list({allowed[n]["id"]: allowed[n] for n in targets}.values())
+    if len(selected) > 1 and read.get("mode") != "search":
+        return "跨来源补读须使用检索词，不能跨资料套用相同页码或对象。"
     query = clean(read.get("query"))
     mode = read.get("mode")
     request = None
@@ -65,20 +72,22 @@ def return_to_source(read, state, run, limit, sources, evidence, originals, emit
         return "资料版本已变化，停止补读。"
     receipt = dict(question=number, goal=question["goal"], ref=ref, mode=mode, query=query,
                    criterion=criterion, review=len(state["final_reviews"]), refs=[])
+    receipt["sources"] = targets
     if request:
         receipt["object"] = request
     state["review_read_used"] = True
     state["review_read"] = receipt
+    state["source_read_count"] = state.get("source_read_count", 0) + 1
     state["supplement_count"] = state.get("supplement_count", 0) + 1
     record(state, "review_read", criterion, question=number, ref=ref)
     emit("trace", f"定向补读 · 问题 {number} · {source['title'][:60]} · {criterion}")
-    candidates = local_passages([source], query or criterion, limit, emit, request=request)
+    candidates = local_passages(selected, query or criterion, limit, emit, request=request)
     if limit.finish.is_set() or not limit.current_scope():
         return "收尾或资料发生变化，未采用补读结果。"
     # A passage already seen by the reviewer is not new information.
     reopen = set(range(1, len(evidence)+1)) - originals
     refs, reused = supplement_refs(evidence, candidates, query or criterion, "", reopen=reopen,
-                                   maximum=8 if request else 4, prefer_methods=purpose(state) == "apply")
+                                   prefer_methods=purpose(state) == "apply")
     receipt.update(refs=refs, reopened=reused)
     if not refs:
         return "定向补读没有找到新材料，未批准原草稿。"

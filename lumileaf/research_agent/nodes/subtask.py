@@ -61,11 +61,15 @@ def investigate(cursor, task, run, limit, emit, evidence, sources, model_config,
     delivery = state.get("delivery")
     if delivery:
         plan = f"本轮交付目标：{delivery['outcome']}（只处理分配给你的问题）\n" + plan
+    brief = run.get("subtask_skill_prompt", run.get("skill_prompt", ""))
+    owner = task.get("domain")
+    if owner in run.get("domain_briefs", {}):
+        brief = "\n".join([run.get("branch_base", ""), run["domain_briefs"][owner]])
     local = dict(run, original_question=run.get("question", ""), question=task["question"],
                  query=task["query"], history="",
                  reads=task.get("reads", []), role=role, inherited=len(inherited),
                  reading_notes=checkpoint.get("reading_notes", []),
-                 skill_prompt=run.get("subtask_skill_prompt", run.get("skill_prompt", "")),
+                 skill_prompt=brief,
                  academic_query=task.get("external_query") or task.get("academic_query", ""),
                  plan=checkpoint.get("draft", plan),
                  evidence=checkpoint.get("evidence", inherited), scanned=checkpoint.get("scanned", 0),
@@ -146,7 +150,7 @@ def subtask_node(graph_state, *, state, run, limit, publish, emit, evidence, sou
     if batch:
         pending = [i for i in pending if tasks[i]["status"] == "待执行"]
         # Only launch workers for which the mandatory write and audit can still fit.
-        slots = max(0, remaining_calls(limit) - 2)
+        slots = max(0, remaining_calls(limit) - 1 - getattr(limit, "audit_batches", 1))
         workers = [i for i in pending if not tasks[i].get("collect_only")]
         if slots < len(workers):
             for i in workers[slots:]:
@@ -225,7 +229,7 @@ def subtask_node(graph_state, *, state, run, limit, publish, emit, evidence, sou
             return
         publish("执行")
 
-    dispatch(pending, graph, run.get("policy", {}).get("parallelism", 3), limit, prepare, receive)
+    dispatch(pending, graph, getattr(limit, "worker_count", lambda n: n)(run.get("policy", {}).get("parallelism", 3)), limit, prepare, receive)
     if stopped:
         return {"route": "end", "result": (stopped, "")}
     return {"cursor": len(tasks), "route": "evaluate" if batch else "next_task"}

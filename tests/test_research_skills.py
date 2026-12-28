@@ -101,12 +101,11 @@ class ResearchSkillTests(unittest.TestCase):
         self.assertEqual(state["skill"], "literature_compare")
         self.assertIn("逐篇取证", SKILLS[state["skill"]].description)
 
-    def test_comparison_without_articles_asks_for_sources(self):
+    def test_comparison_without_articles_uses_disclosed_model_fallback(self):
         result, _ = self.classify(
             "比较两篇论文", {"mode": "research", "source": "academic",
                        "skill": "literature_compare", "documents": []})
-        self.assertEqual(result["route"], "end")
-        self.assertEqual(result["result"][0], "等待补充")
+        self.assertEqual(result["route"], "fallback")
 
     def test_empty_state_still_classifies(self):
         state = {}
@@ -258,7 +257,8 @@ class ResearchSkillTests(unittest.TestCase):
         catalog = discover_domain_skills()
         self.assertEqual(set(catalog), {"computer_science", "medicine", "architecture", "game"})
         self.assertIn("版本", load_domain_skill("game").instructions["answer"])
-        self.assertEqual(load_domain_skill("game").workflow["max_supplements"], 0)
+        for name in catalog:
+            self.assertTrue({"max_tasks", "max_supplements"}.isdisjoint(load_domain_skill(name).workflow))
         self.assertIn("当前最新正式版本", load_domain_skill("game").instructions["plan"])
         self.assertIn("不猜测具体版本号", load_domain_skill("game").instructions["draft"])
         with TemporaryDirectory() as directory:
@@ -298,7 +298,7 @@ class ResearchSkillTests(unittest.TestCase):
                   state=state, publish=lambda _: None, emit=lambda *args: None,
                   call=lambda system, user: captured.append((system, user)) or json.dumps({
                       "tasks": [{"title": "核对版本", "question": "当前版本？", "web": True}]}))
-        self.assertIn("1 至 2 个", captured[0][0])
+        self.assertIn("按复杂度规划所需的实质步骤", captured[0][0])
         self.assertIn("平台或服务器", captured[0][0])
         self.assertIn("网页搜索：开启", captured[0][1])
         assessment = evaluate_node(None, run={"workflow_profile": game.workflow,
@@ -306,7 +306,7 @@ class ResearchSkillTests(unittest.TestCase):
                                    state={"goal": "游戏机制", "tasks": [{"answer": "待验证"}]},
                                    evidence=[], emit=lambda *args: None,
                                    call=lambda *args: '{"assessment":"缺口","query":"补查"}')
-        self.assertEqual(assessment["route"], "summarize")
+        self.assertEqual(assessment["route"], "supplement")
         medicine = load_domain_skill("medicine")
         state = {"goal": "临床证据", "tasks": [{"answer": "待验证"}], "supplement_count": 1}
         arguments = dict(run={"workflow_profile": medicine.workflow}, state=state,
@@ -359,7 +359,7 @@ class ResearchSkillTests(unittest.TestCase):
     def test_library_without_matching_evidence_does_not_use_model_memory(self):
         events = []
         run = {"evidence": [], "scanned": 0, "academic": False,
-               "library_only": True, "query": "不匹配的内容"}
+               "library_only": True, "question": "只用知识库回答", "query": "不匹配的内容"}
         status, answer = answer_question(
             run, [], {}, "", "dark", RunLimit(), lambda *args: events.append(args),
             model=lambda *args, **kwargs: self.fail("无证据时不应调用模型"))
@@ -401,6 +401,8 @@ class ResearchSkillTests(unittest.TestCase):
         sources = [{"kind": "text", "id": "paper-1", "title": "文章甲", "text": "unrelated"}]
 
         def model(config, key, messages, on_chunk=None, *, cancel=None):
+            if "未开启深度搜索" in messages[0]["content"]:
+                return "缺少文章内容，无法判断文章的具体结论。"
             self.assertIn("判断用户当前的意图", messages[0]["content"])
             self.assertNotIn("library_qa", messages[0]["content"])
             return '{"mode":"lookup","source":"library","documents":[1],"skill":"library_qa"}'

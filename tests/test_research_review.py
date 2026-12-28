@@ -159,6 +159,6 @@ class ResearchReviewTests(TestCase):
         self.assertEqual(self.state["quality"], "待核验")
         self.assertEqual(self.state["gap"], "仍缺原文")
         result = evaluate_node({}, state=self.state, evidence=self.run["evidence"], emit=self.emit,
-                               call=lambda *args: '{"query":"again"}')
+                               run={"policy": {"max_supplements": 1}}, call=lambda *args: '{"query":"again"}')
         self.assertEqual(result["route"], "summarize")
         self.assertEqual(self.state["stop_reason"], "已达补查上限")

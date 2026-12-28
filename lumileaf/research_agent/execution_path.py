@@ -1,7 +1,7 @@
 """Project the actual plan, branch states and review passes into one execution graph."""
 
 
-from .dependencies import dependencies, task_layers
+from .dependencies import dependencies, task_label, task_layers
 from .evidence_context import quality_text
 from .path_events import supplement_evidence, supplement_summary
 
@@ -63,15 +63,17 @@ def execution_path(run):
         for i in layer:
             task = tasks[i]
             status = task["status"]
-            if task.get("reused_from"):
+            if state.get("restarting_task") == i + 1:
+                status = current
+            elif task.get("reused_from"):
                 status = "已复用"
             elif status == "执行中":
                 status = current
             elif status == "待执行":
                 status = pending
-            tag = chr(65 + i)
+            tag = task_label(i + 1)
             parents = graph[i]
-            detail = "依赖 " + "、".join(chr(65+p) for p in parents) if parents else "独立取证"
+            detail = "依赖 " + "、".join(task_label(p + 1) for p in parents) if parents else "独立取证"
             if task.get("input_needs"):
                 detail += " · " + "、".join(task["input_needs"].values())
             cited = original_refs.get(i, task.get("cited"))
@@ -99,7 +101,7 @@ def execution_path(run):
         return [f"task-{i+1}" for i in range(len(tasks)) if i not in required | delegated]
 
     if not reviews and tasks:
-        main("check-1", "汇合评估", "评", pending)
+        main("check-1", "汇合评估", "评", current if step == "check-1" else pending)
         rows[-1][0]["depends_on"] = [f"task-{n}" for n in sorted(dispatched)] or review_inputs()
     known_tasks = set()
     for i, review in enumerate(reviews, 1):
@@ -139,7 +141,7 @@ def execution_path(run):
             finished = any(k in review for k in ("added", "added_refs", "new_refs", "reopened_refs"))
             status = ("已完成" if count or reopened else "无新增") if finished else (
                 current if step == key else pending)
-            tag = chr(64+review["target"]) if review.get("target") else ""
+            tag = task_label(review["target"]) if review.get("target") else ""
             main(key, ("定向补查 · " + tag) if tag else "定向补查", f"补{i}", status)
             extra = rows[-1][0]
             extra.update(added=count, reopened=len(reopened), added_refs=fresh,
@@ -151,16 +153,16 @@ def execution_path(run):
             revisions = review.get("revisions", [])
             detail = supplement_summary(review, identifiers=True) if finished else ""
             if revisions:
-                detail += " · 重做 " + "、".join(chr(64+r["task"]) + ("" if r["accepted"] else "（保留原发现）") for r in revisions)
+                detail += " · 重做 " + "、".join(task_label(r["task"]) + ("" if r["accepted"] else "（保留原发现）") for r in revisions)
             if review.get("skipped_revisions"):
-                detail += " · 沿用 " + "、".join(chr(64+n) for n in review["skipped_revisions"])
+                detail += " · 沿用 " + "、".join(task_label(n) for n in review["skipped_revisions"])
             rows[-1][0]["detail"] = detail or review.get("query", "")
             if finished:
                 extra["refs"] = list(dict.fromkeys([*review.get("new_refs", []), *fresh, *reopened]))
             first_revision = len(rows)
             for change in revisions:
                 n = change["task"]
-                main(f"revise-{i}-{n}", "重做 · " + tasks[n-1]["title"], "重" + chr(64+n),
+                main(f"revise-{i}-{n}", "重做 · " + tasks[n-1]["title"], "重" + task_label(n),
                      "已完成" if change["accepted"] else "未采纳")
                 rows[-1][0].update(agent=tasks[n-1].get("role", "资料研究"), changed=change.get("changed", change["accepted"]))
                 before = "、".join(f"E{v}" for v in change.get("previous", [])) or "无"
@@ -170,7 +172,7 @@ def execution_path(run):
             if i == len(reviews):
                 for pos in state.get("pending_revision", []):
                     key = f"revise-{i}-{pos+1}"
-                    main(key, "重做 · " + tasks[pos]["title"], "重" + chr(65+pos),
+                    main(key, "重做 · " + tasks[pos]["title"], "重" + task_label(pos + 1),
                          current if pos in state.get("active_revisions", []) or
                          ("active_revisions" not in state and step == key) else pending)
                     rows[-1][0].update(agent=tasks[pos].get("role", "资料研究"), task=pos)
@@ -185,6 +187,8 @@ def execution_path(run):
             for node in scheduled:
                 node.update(depends_on=[rows[-1][0]["id"]], grouped=len(scheduled)>1)
             add(scheduled)
+    if reviews and step == f"check-{len(reviews)+1}":
+        main(step, "再次评估", f"评{len(reviews)+1}", current)
     if tasks and state.get("requirements"):
         reviewed = state.get("final_reviews", [])
         published = state.get("publication")

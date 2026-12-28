@@ -16,8 +16,6 @@ QPushButton#Primary, QPushButton#Quiet[analysisAction="true"] {
 }
 QPushButton#Primary:hover, QPushButton#Quiet[analysisAction="true"]:hover { background: #e2b493; }
 QPushButton#Primary:disabled { background: #554034; border-color: #684e3e; color: #ba9e85; }
-QListWidget#PaperList::item:hover { background: #3f2c1f; }
-QListWidget#PaperList::item:selected { background: #593e30; border-color: #92684f; color: #fff1df; }
 QTabBar::tab:selected { color: #fff1df; border-bottom-color: #e7b38b; }
 QWidget#SageCard { background: #302219; border-bottom: 1px solid #60452f; }
 QLabel#SageTitle { color: #f5e6d8; font-weight: 700; font-size: 21px; }

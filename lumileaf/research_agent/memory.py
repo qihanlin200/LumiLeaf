@@ -57,7 +57,7 @@ def project_leads(space, previous, allowed, question):
         return []
     scored = {}
     replaced = {r["parent"] for r in previous if r.get("parent")}
-    for prior in reversed(previous[-32:]):
+    for prior in reversed(previous):
         if (prior.get("id") in replaced or prior.get("status") not in ("已完成", "部分完成")
                 or not current_record(space, prior, allowed)):
             continue
@@ -66,7 +66,7 @@ def project_leads(space, previous, allowed, question):
             continue
         deps = versions(prior.get("scope", {}))
         rows = prior.get("evidence", [])
-        for n in publication.get("cited", [])[:24]:
+        for n in publication.get("cited", []):
             if type(n) is not int or not 1 <= n <= len(rows):
                 continue
             row = rows[n-1]
@@ -80,7 +80,7 @@ def project_leads(space, previous, allowed, question):
             key = (sid, deps[sid], position + 1)
             if score:
                 scored[key] = max(score, scored.get(key, 0))
-    return sorted(scored, key=scored.get, reverse=True)[:6]
+    return sorted(scored, key=scored.get, reverse=True)
 
 
 def navigation_leads(run, window):

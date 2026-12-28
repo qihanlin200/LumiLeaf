@@ -3,7 +3,7 @@ from .policy import report_tools
 
 REPORT_VOICE = (
     "报告正文使用专业、直接的书面语，按用户要求选择语言、详略和格式。"
-    "除非用户另定格式，首段置于所有小标题和图表之前。首句点明原问的研究对象，直接给出核心结论，"
+    "按问题和交付形式选择结构。一般说明文可先写导语，清单、表格或操作方案可直接交付。首句点明原问的研究对象，直接给出核心结论，"
     "再用一两句解释关键依据、作用机制或适用边界。证据不足时说明能确定什么、什么尚无定论。"
     "读者只看题目和首段就应知道答案。避免泛指开场、复述问题、罗列流程或堆叠实现术语。"
     "全文围绕同一条论述主线。首次使用术语时解释其作用，每节从前文尚未解决的具体问题出发，"
@@ -18,7 +18,7 @@ REPORT_VOICE = (
 
 _COMPOSITION = (
     "内容排版规范：先回答问题，再组织必要的解释、数据和证据。"
-    "首段用提问中的对象和动词说清答案，让读者知道方案为什么有效。"
+    "需要导语时用提问中的对象和动词说清答案，让读者知道方案为什么有效。"
     "每节围绕一个具体问题展开，标题概括本节要点，正文衔接前文。短回答直接呈现。"
     "用户未指定格式时，长报告用同级 ## 标题，标题不手写编号。步骤统一用 1. 2.，并列项用 - 。"
     "将可独立阅读的内容分段，以便排版时组合。"
@@ -45,3 +45,27 @@ def report_composition(policy):
     return _COMPOSITION.format(
         diagram=_DIAGRAM if "local.mer" in tools else "用连续正文讲清流程，不输出图示代码。",
         chart="排版 Agent 会阅读整篇报告，自主决定是否以及如何呈现图表。" if "local.visual_explainer" in tools else "")
+
+
+def visual_writing_guide(outline):
+    """Translate the selected relationships into evidence-bearing Markdown for the author."""
+    kinds = {k for chapter in outline for k in chapter.get("visuals", [chapter["visual"]])}
+    rules = [
+        "按用户的交付形式组织，需要分节时可采用提纲小标题。"
+        "正文须独立可读，保留完整论述、限制、反例和就近引用。"
+        "有可定位的原文时可直接使用原句。使用表格时独立成块，每行有出处，前后留空行。"
+        "表格配以解释，不能代替核心论述。不能输出内部字段、图名占位符或图形代码。"
+        "若与用户指定格式、事实、审查意见冲突，优先满足这些约束，放弃不合适的配图。"]
+    if kinds.intersection({"bars", "dots", "trend", "stack", "waffle"}):
+        rules.append("数值图使用可逐字定位的同口径数值和对象，或给出同口径对比表，第一列为对象短名，其后每列一个指标，"
+                     "每个数值单元格只放原始数字、单位及引用。注明比较条件，禁用自行推算或不可比的值。")
+    if kinds.intersection({"sequence", "flowchart"}):
+        rules.append("时序及有向流程可用逐句交互或三列表格逐行写清每次交互，列依次为发起方、接收方、消息。"
+                     "每行只写一个有依据的方向，角色命名一致，消息用简短原词，区分条件和实际结果。")
+    if "timeline" in kinds:
+        rules.append("时间线可用连续的原文摘录或两列年表，第一列是时间或阶段，第二列是对应事件及其引用，按时间先后每行一个事件。")
+    if kinds.intersection({"decision", "compare", "overview"}):
+        rules.append("并列对照、条件与结果、导览各项使用短标签与完整说明，同一项写在同一行，保留否定和限制条件。")
+    if kinds.intersection({"flow", "replay"}):
+        rules.append("线性流程在同一有序列表中逐步写明动作，以简短动作短语开头，不把互斥条件串成步骤。")
+    return "\n" + "\n".join(rules)

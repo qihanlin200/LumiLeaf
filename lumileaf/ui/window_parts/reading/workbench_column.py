@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from functools import partial as bind
 import json
+import re
 from html import escape
 from threading import Event
 
@@ -64,7 +65,7 @@ class WorkbenchColumnMixin:
         skills.addWidget(self.reading_skill, 1)
         skills.addWidget(button("管理", self.manage_codex_skills))
         wl.addWidget(self.skill_row)
-        self.refresh_reading_skills()
+        self.skill_row.hide()
         tabs = QTabWidget()
         self.analysis_tabs = tabs
         self.analysis_frame = AnalysisBreathingFrame()
@@ -161,6 +162,8 @@ class WorkbenchColumnMixin:
         return workspace
 
     def refresh_reading_skills(self):
+        if not self.reading_panes:
+            return
         from lumileaf.services.reading_skills import enabled_skills
 
         try:
@@ -218,8 +221,18 @@ class WorkbenchColumnMixin:
         else:
             text = draft or saved or "选择快速阅读后点击“阅读”开始分析。"
         footer = ""
+        if mode == "quick" and not draft and record.get("complete"):
+            other = re.search(r"(?m)^##[ \t]+其他疑点[ \t]*\n", text)
+            if other and text[other.end():].strip() and not re.search(r"(?m)^#{1,2}\s", text[other.end():]):
+                expanded = self.paper_runtime().get("show_other_questions", False)
+                if not expanded:
+                    text = text[:other.start()].rstrip()
+                action = "收起" if expanded else "展开"
+                footer = f'<hr><p><a href="lumileaf-analysis:questions">{action}其他疑点</a></p>'
         if not draft and record.get("resume") and not record.get("complete"):
             footer = '<hr><p align="left" style="-qt-block-indent:0;"><a href="lumileaf-analysis:continue">继续阅读</a></p>'
+        if mode == "full" and record.get("context_overflow"):
+            footer = '<hr><p><a href="lumileaf-analysis:segment">沿用本次阅读要求，转为分段精读</a></p>'
         def prepare_markup(source):
             source = link_analysis_pages(source, self.paper['id'], len(self.doc))
             cards = {}
@@ -286,7 +299,20 @@ class WorkbenchColumnMixin:
             self.analyze()
 
     def continue_reading(self, url):
-        if url.toString() == "lumileaf-analysis:continue":
+        if url.toString() == "lumileaf-analysis:questions" and self.paper:
+            state = self.paper_runtime()
+            state["show_other_questions"] = not state.get("show_other_questions", False)
+            scroll = self.summary.verticalScrollBar()
+            position = scroll.value()
+            self.refresh_analysis()
+            scroll.setValue(position)
+        elif url.toString() == "lumileaf-analysis:segment" and self.paper:
+            record = self.paper.get("analyses", {}).get("full", {})
+            if record.get("context_overflow"):
+                saved = record.get("resume", {})
+                self.analyze(mode="deep", instruction=saved.get("instruction", ""),
+                             previous_report=saved.get("previous_report", ""))
+        elif url.toString() == "lumileaf-analysis:continue":
             self.analyze(resume_reading=True)
 
     def analyze(self, *, mode=None, resume_reading=False, paper=None, instruction='', previous_report=''):
@@ -340,7 +366,11 @@ class WorkbenchColumnMixin:
         skill_prompt = None
         if skill_id:
             from lumileaf.services.reading_skills import reading_prompt
-            skill_prompt = bind(reading_prompt, self.library.root, skill_id, instruction or paper["title"])
+            from lumileaf.research_agent.context_capacity import input_capacity, byte_size
+            capacity = input_capacity(config, stage="writing")
+            budget = None if capacity is None else max(0, capacity - byte_size(instruction + previous_report)) // 3
+            skill_prompt = bind(reading_prompt, self.library.root, skill_id, instruction or paper["title"],
+                                budget=budget)
         pack = get_theme(record['theme_id'] if resume else self.profile_config["theme"])
         try: key = window_module.keyring.get_password(KEYRING_SERVICE, config.get('key_account','api')) or ''
         except Exception as exc: self.error(str(exc)); return
@@ -356,6 +386,8 @@ class WorkbenchColumnMixin:
         completed = list(resume['completed']) if resume else []
         title = resume['title'] if resume else ""
         partial = resume['partial'] if resume else ""
+        chunk_room = resume.get('chunk_room') if resume else None
+        synthesis_capacity = resume.get('synthesis_capacity') if resume else None
         active_plan = resume.get('plan') if resume else ('v7' if mode == 'deep' else 'full-v1' if mode == 'full' else 'v5')
         progress_total = 1
         progress_phase = 'segments'
@@ -464,22 +496,23 @@ class WorkbenchColumnMixin:
                                           if mode == 'quick' else deep_draft())
         if self.paper is paper: self.refresh()
 
-        def save_partial(*, stopped=False):
+        def save_partial(*, stopped=False, overflow=False):
             status = '已停止阅读' if stopped else '阅读未完成'
             deep_parts = deep_draft() if mode in ('full', 'deep') else {}
             paper.setdefault('analyses', {})[mode] = dict(
-                text=f'**{status}**\n\n'+analysis_text(), complete=False, stopped=stopped,
+                text=f'**{status}**\n\n'+analysis_text(), complete=False, stopped=stopped, context_overflow=overflow,
                 **({'report': deep_parts['report'],
                     'segments_text': deep_parts['segments']} if deep_parts else {}),
                 model=config['model'], theme_id=pack.identifier, assistant_name=pack.assistant_name,
                 interrupted_at=datetime.now(timezone.utc).isoformat(),
                 resume=dict(completed=completed.copy(), title=title, partial=partial,
                             profile=checkpoint_profile, reading_skill=skill_id,
-                            plan=active_plan, instruction=instruction, previous_report=previous_report),
+                            plan=active_plan, chunk_room=chunk_room, synthesis_capacity=synthesis_capacity,
+                            instruction=instruction, previous_report=previous_report),
             )
             self.library.save(paper)
         def progress(serialized):
-            nonlocal title, partial, progress_total, active_plan
+            nonlocal title, partial, progress_total, active_plan, chunk_room, synthesis_capacity
             nonlocal progress_phase, segment_total, synthesis_round, synthesis_total
             event = json.loads(serialized)
             if event['kind'] == 'discard_synthesis':
@@ -489,10 +522,12 @@ class WorkbenchColumnMixin:
                     title = partial = ''
             elif event['kind'] == 'plan':
                 active_plan = event.get('plan', active_plan)
+                chunk_room = event.get('chunk_room', chunk_room)
                 progress_total = max(1, event['total'])
                 segment_total = max(1, event.get('segment_total', progress_total - 1))
                 update_progress()
             elif event['kind'] == 'phase':
+                synthesis_capacity = event.get('synthesis_capacity', synthesis_capacity)
                 progress_phase = event['phase']
                 if progress_phase == 'synthesis':
                     synthesis_round = max(1, event['round'])
@@ -568,7 +603,8 @@ class WorkbenchColumnMixin:
 
         def failed(error):
             cleanup()
-            if completed or title: save_partial()
+            if completed or title:
+                save_partial(overflow=mode == "full" and "上下文" in str(error))
             if self.paper is paper: self.refresh()
 
         def stopped():

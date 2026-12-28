@@ -128,7 +128,7 @@ def matching_pages(paper, names, topics, check):
                 end = i+1
             key = ("实验表", TABLE_CAPTION.match(line)[1])
             hits[key] = ((len(matches)/len(words), len(matches), -page), page, "实验表", line, parts[start:end])
-    return sorted(hits.values(), key=lambda row: row[0], reverse=True)[:2]
+    return sorted(hits.values(), key=lambda row: row[0], reverse=True)
 
 
 def matching_spans(row, pattern):
@@ -157,7 +157,7 @@ def review_sources(state, run, sources, evidence, limit, emit):
     # This is a bounded selection from the existing index, not a fresh search or reading
     # action. Respect a disabled/exhausted supplement policy and leave the next pass
     # available to the coordinator for a question the cached pages cannot settle.
-    recover = purpose(state) == "paper_review" and state.get("supplement_count", 0) < cap
+    recover = purpose(state) == "paper_review" and cap > 0
     counter = bool(COUNTER.search(question))
     if not (recover or counter):
         return
@@ -185,11 +185,10 @@ def review_sources(state, run, sources, evidence, limit, emit):
                                                    kind="待核对的例外", label="", spans=spans))
     checks = list(retained)
     seen = {r["ref"] for r in checks}
-    counter_slots = 2 - sum(r["kind"] == "待核对的例外" for r in checks)
     checks.extend([v for _, v in sorted(candidates.values(), key=lambda x: -x[0])
-                   if v["ref"] not in seen][:counter_slots])
+                   if v["ref"] not in seen])
     exception = "待核对的例外"
-    seek_exception = (counter and state.get("supplement_count", 0) < cap
+    seek_exception = (counter and cap > 0
                       and not any(c["kind"] == exception for c in checks))
     if recover or seek_exception:
         known = {signature(row): n for n, row in enumerate(evidence, 1) if row.get("id") in papers}
@@ -305,7 +304,7 @@ def implementation_sources(state, run, sources, evidence, limit, emit):
             names.update(re.findall(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b", param))
         if not (names or parameter_goals or params or PARAMETER.search(question)):
             continue
-        if state.get("supplement_count", 0) >= cap:
+        if not cap or state.get("writing_read_used"):
             continue
         try:
             paper = limit.papers.cached(source)
@@ -328,8 +327,8 @@ def implementation_sources(state, run, sources, evidence, limit, emit):
                 continue
             rank = (kind != "实验表", score, str(sid))
             candidates.append((rank, source, targets, page, kind, label, parts))
-    # Rank before applying the cross-paper cap. Named configuration beats incidental ablations.
-    for _, source, targets, page, kind, label, parts in sorted(candidates, key=lambda c: c[0], reverse=True)[:4]:
+    # Rank across papers. Named configuration beats incidental ablations.
+    for _, source, targets, page, kind, label, parts in sorted(candidates, key=lambda c: c[0], reverse=True):
         item = dict(id=source["id"], title=source["title"], page=page, level="原文", kind="paper",
                     **page_material(parts))
         key = signature(item)
@@ -339,6 +338,8 @@ def implementation_sources(state, run, sources, evidence, limit, emit):
         locations.append(dict(goals=targets, ref=known[key], page=page+1, kind=kind, label=label))
     if locations:
         if len(evidence) > original_count:
+            state["writing_read_used"] = True
+            state["source_read_count"] = state.get("source_read_count", 0) + 1
             state["supplement_count"] = state.get("supplement_count", 0) + 1
         state["implementation_sources"] = locations
         emit("trace", f"写作回读 · 定位到 {len(locations)} 处实现步骤、图示或参数依据")

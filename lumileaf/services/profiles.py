@@ -2,13 +2,30 @@
 import uuid
 
 
+SEARCH_ENGINES = {"bing": "Bing", "google": "Google"}
+
+
+TOKEN_FIELDS = ("context_window", "context_length", "max_context_tokens",
+                "max_input_tokens", "max_output_tokens", "max_completion_tokens")
+
+
+def token_settings(profile):
+    result = {k: profile[k] for k in TOKEN_FIELDS if type(profile.get(k)) is int and profile[k] > 0}
+    choices = profile.get("stage_reasoning")
+    if isinstance(choices, dict):
+        result["stage_reasoning"] = {k: v for k, v in choices.items()
+                                     if k in ("plan", "decision", "writing", "audit", "layout", "local_scope")
+                                     and v in ("low", "high", "max")}
+    return result
+
+
 def normalize_profiles(config):
     if config.get('profiles'):
         result = {'profiles': [dict(p) for p in config['profiles']], 'active_id': config.get('active_id')}
     else:
         result = {'profiles': [{'id': 'legacy', 'name': '默认模型',
                   'endpoint': config.get('endpoint', 'https://api.openai.com/v1'),
-                  'model': config.get('model', ''), 'key_account': 'api'}], 'active_id': 'legacy'}
+                  'model': config.get('model', ''), 'key_account': 'api', **token_settings(config)}], 'active_id': 'legacy'}
     for profile in result['profiles']:
         profile.pop('max_input_chars', None)
     if result['active_id'] not in [p['id'] for p in result['profiles']]:
@@ -34,6 +51,7 @@ def export_profiles(config, secrets=None):
     profiles = []
     for profile in config['profiles']:
         item = {field: profile[field] for field in ('name', 'endpoint', 'model')}
+        item.update(token_settings(profile))
         if profile['id'] in secrets and secrets[profile['id']]:
             item['api_key'] = secrets[profile['id']]
         profiles.append(item)
@@ -63,7 +81,10 @@ def import_profiles(document):
         secret = row.get('api_key')
         if secret is not None and (not isinstance(secret, str) or len(secret) > 16384):
             raise ValueError(f'第 {index} 个模型的 API Key 无效。')
+        if any(type(row[k]) is not int or row[k] <= 0 for k in TOKEN_FIELDS if k in row):
+            raise ValueError(f'第 {index} 个模型的上下文或输入输出容量无效。')
         profile = new_profile()
+        profile.update(token_settings(row))
         profile.update(name=row['name'].strip(), endpoint=row['endpoint'].strip(),
                        model=row['model'].strip())
         profiles.append(profile)

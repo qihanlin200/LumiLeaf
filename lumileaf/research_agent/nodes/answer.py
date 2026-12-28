@@ -1,5 +1,6 @@
 """Research graph node: answer."""
 from ..conversation import dialogue
+from .. import model_fallback
 from ..operations import CITATION, answer_question
 from ..policy import skill_enabled
 from ..answer_layout import layout_blocks, local_layout
@@ -10,6 +11,11 @@ def answer_node(_, *, run, state, publish, sources, model_config, key, theme, li
         publish("作答")
     # Legacy mode-only decisions may still request an explicit search via the UI.
     if state.get("mode") == "chat" and state.get("source") == "model" and not run.get("academic"):
+        notice = ""
+        if model_fallback.empty_chat(run, sources) and not run.get("sources"):
+            notice = model_fallback.disclosure() + "\n\n"
+            emit("chunk", notice)
+            state["model_fallback"] = True
         emit("trace", "对话回复 · 结合本会话上下文")
         system = (
             "你是陪用户一起思考的研究伙伴。自然接话，先回应对方真正关心的事，按需要展开，别套用研究报告。"
@@ -24,12 +30,14 @@ def answer_node(_, *, run, state, publish, sources, model_config, key, theme, li
         if not answer.strip():
             return {"result": ("失败", "模型未返回对话内容，请重试。")}
         publish("完成")
-        return {"result": ("已完成", CITATION.sub("〔引用未核验〕", answer.strip()))}
+        return {"result": ("已完成", notice + CITATION.sub("〔引用未核验〕", answer.strip()))}
     if state.get("mode") == "lookup" and state.get("subject"):
         # The resolved subject can include private context. Only expand the local search.
         run = dict(run, lookup_subject=state["subject"], query=state["subject"] + "\n" + run["query"],
                    academic_query=run.get("academic_query") or run["query"])
-    status, answer = answer_question(run, sources, model_config, key, theme, limit, emit,
+    # The desktop worker saves a copy on every publish. Keep the fallback marker
+    # on the graph's live state when retrieval switches to a conversational answer.
+    status, answer = answer_question(dict(run, workflow=state), sources, model_config, key, theme, limit, emit,
                                      model=model, academic=academic)
     if status == "已完成":
         if skill_enabled(run.get("policy", {}), "answer_layout"):

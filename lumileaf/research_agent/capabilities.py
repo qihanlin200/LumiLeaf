@@ -108,8 +108,8 @@ BUILTINS = (
           "在右侧展示动态工作流，在对话中实时显示能力调用和子任务结果。",
           "跟踪研究目标和节点状态|实时展示调用及返回结果|任务结束后折叠过程并展示结论报告"),
     Entry("answer_layout", "method", "回答排版", "LumiLeaf", "matrix", True,
-          "按报告内容自动选择 Mermaid、Visual Explainer 和 Quarto，保留回答原文。",
-          "阅读定稿并选择整页引擎，逐节设计插图|核对原文关系并在执行追踪中说明工具选择|保存设计，预览与导出共用同一文档",
+          "写作前规划章节和配图，定稿后选择 Mermaid、Visual Explainer 和 Quarto，保留正文与引用。",
+          "根据研究发现规划章节与配图，供正文写作使用|对照定稿逐节核对插图并说明选择依据|保存设计，预览与导出共用同一文档",
           deps=" ".join(REPORT_TOOLS)),
     _method("mindmap", "flow", True),
     _method('method.impl', 'skills', True, 'local.pdf mcp.git mcp.ctx'),
@@ -234,7 +234,7 @@ METHOD_SCENARIOS.update({
     "method.creator": "同一套研究流程需要反复执行，或已有技能经常误触发、漏掉关键步骤。",
     "method.review": "撰写综述或准备开题时，需要系统筛选相关研究，梳理共识、争议和研究空白。",
     "research_card": "研究任务开始后，需要在对话中跟踪各个步骤，或在任务完成后回看执行记录。",
-    "answer_layout": "研究报告终审后，Agent 根据用户问题和全文决定整页布局，也可保留纯文本。",
+    "answer_layout": "综合写作前规划论述结构与图表，终审后按定稿核对图文并选择整页布局，也可保留纯文本。",
     "library_qa": "围绕知识库中的文章提问，需要查找原文、解释作者观点或核对某个结论的出处。",
     "literature_compare": "已选定两篇或更多论文，需要逐项对比研究问题、方法、实验结果和局限。",
 })
@@ -462,7 +462,7 @@ def document_steps(doc):
     return numbered or headings or [doc.body[:400] + ("…" if len(doc.body) > 400 else "")]
 
 
-def method_profile(a, question=""):
+def method_profile(a, question="", *, budget=None):
     if a.custom and a.workflow is not None:
         return DomainSkill(a.id, a.name, a.description, a.workflow, a.stages)
     if isinstance(a, CodexEntry):
@@ -477,7 +477,7 @@ def method_profile(a, question=""):
         folder = method_folder(a.id)
         doc = agent_skills.read(folder)
     steps = a.steps.split("|") if a.id in UPSTREAM else ()
-    instructions = agent_skills.instructions(doc, folder, question, steps=steps)
+    instructions = agent_skills.instructions(doc, folder, question, steps=steps, budget=budget)
     # The planner already sees the full handbook. These built-in methods teach
     # a process, unlike skills whose templates are needed to produce the answer.
     if steps and not a.custom and a.id in {"method.mem", "method.opt", "method.eval",

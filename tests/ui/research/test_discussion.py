@@ -102,6 +102,40 @@ class ResearchSizingTests(WindowTestCase):
             self.assertEqual(thinking.title_opacity.opacity(), 1.0)
             self.assertFalse(thinking.glow.isEnabled())
 
+    def test_current_thinking_step_shares_the_header_pulse(self):
+        self.window.show()
+        self.window.toggle_research()
+        workspace = self.window.research_workspace
+        run = dict(id="pulse", question="问题", answer="", status="运行中", evidence=[],
+                   trace=[("2026-01-01T00:00:00", "确认范围 · 核对指代")], workflow={"mode": "research"})
+        workspace.render_discussion({"runs": [run]})
+        self.app.processEvents()
+        thinking = workspace.turn_rows["pulse"][-1].thinking
+        first = thinking.rows[0]
+        self.assertIs(thinking.current_activity, first)
+        thinking.breath.setCurrentTime(850)
+        run["trace"].append(("2026-01-01T00:00:08", "任务规划 · 分析目标和关键步骤"))
+        thinking.bind(run, {}, "运行中")
+        plan = thinking.rows[-1]
+        self.assertIsNone(first.icon.graphicsEffect())
+        self.assertIs(thinking.current_activity, plan)
+        self.assertLess(plan.icon.graphicsEffect().color().alphaF(), .1)
+        thinking.breath.setCurrentTime(1700)
+        self.assertGreater(plan.icon.graphicsEffect().color().alphaF(), .9)
+        thinking.toggle.click()
+        self.assertIsNone(plan.icon.graphicsEffect())
+        thinking.toggle.click()
+        self.assertIs(thinking.current_activity, plan)
+        thinking.bind(run, {"draft": "100"}, "运行中")
+        self.assertIsNone(plan.icon.graphicsEffect())
+        self.assertEqual(thinking.current_activity.key, "draft")
+        thinking.bind(run, {}, "已暂停")
+        self.assertIsNone(thinking.current_activity)
+        thinking.bind(run, {}, "运行中")
+        self.assertIs(thinking.current_activity, plan)
+        thinking.hide()
+        self.assertIsNone(plan.icon.graphicsEffect())
+
     def test_full_answer_only_for_partial_preview(self):
         from lumileaf.research_agent.answer_layout import layout_blocks, local_layout
 

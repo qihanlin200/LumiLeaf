@@ -7,6 +7,7 @@ from threading import Lock
 
 from lumileaf.services.lazy import fitz
 from lumileaf.services.retrieval import PassageIndex, query_terms, terms
+from .context_capacity import byte_size
 from .local_tools import TABLE_QUERY, table_number, table_passages
 
 
@@ -28,7 +29,6 @@ OBJECTS = {
     "algorithm": r"\balgorithm\b|算法|伪代码",
     "appendix": r"\bappendix\b|附录",
 }
-PAGE_LIMIT = 8
 
 
 def expanded(text):
@@ -51,7 +51,7 @@ def topic_coverage(query, topics, text):
 def reading_requests(entry, sources):
     """Compile model-facing ordinals into authorized IDs. Never accept file paths."""
     reads = entry.get("reads", [])
-    if not isinstance(reads, list) or len(reads) > 8:
+    if not isinstance(reads, list):
         raise ValueError("无效的阅读列表")
     selected = {str(n) for n in entry.get("documents", [])}
     result = []
@@ -117,7 +117,9 @@ def navigation(window, check, question="", budget=None, *, cache=None):
     rows = []
     tokens = query_terms(expanded(question))
     papers.sort(key=lambda pair: -len(tokens.intersection(terms(pair[1]["title"]))))
-    for number, source in papers[:32]:
+    for index, (number, source) in enumerate(papers):
+        if budget is not None and budget <= 0:
+            break
         check()
         try:
             cached = cache.cached(source) if cache else None
@@ -129,22 +131,27 @@ def navigation(window, check, question="", budget=None, *, cache=None):
                     count = len(doc)
         except (OSError, ValueError, RuntimeError):
             continue
-        allowance = budget // min(len(papers), 32) if budget is not None else float("inf")
+        allowance = budget // (len(papers) - index) if budget is not None else float("inf")
         prefix = f"#{number} ({count}页) "
         # Select by relevance across the whole outline, then restore reading order.
         ranked = sorted(enumerate(headings), key=lambda h: -heading_score(h[1][1], tokens, True))
         kept = []
-        room = allowance - len(prefix) - 3
+        room = allowance - byte_size(prefix) - 4
         for i, (_, title, p) in ranked:
             label = f"{p} {' '.join(title.split())}"
-            if len(label) <= room:
+            if byte_size(label) <= room:
                 kept.append((i, label))
-                room -= len(label) + 3
+                room -= byte_size(label) + 3
         row = " / ".join(t for _, t in sorted(kept))
         if not headings:
             row = "无可靠目录，按正文定位"
         elif len(kept) < len(headings):
             row += " …"
+        if budget is not None:
+            cost = byte_size(prefix + row) + int(bool(rows))
+            if cost > budget:
+                continue
+            budget -= cost
         rows.append(prefix + row)
     return "\n".join(rows)
 
@@ -236,20 +243,40 @@ class Paper:
                 if mode in ("table", "algorithm"):
                     # A caption may precede a continued table/algorithm.
                     stop = min(self.count, start + 2)
-            stop = min(stop, self.count)
-            end = min(stop, start + PAGE_LIMIT)
-            if end < stop:
-                notes.append(f"{label} 尚未读取第 {end+1}–{stop} 页")
+                    # Continue past the neighbouring page only with a matching
+                    # caption or an explicit continuation marker.
+                    identifier = re.match(r"(?:table|表|algorithm|算法)\s*[\dA-Z]+", label, re.I)
+                    while stop < self.count:
+                        check()
+                        text = "\n".join(p.text for p in self.pages.get(stop, ()))
+                        prior = "\n".join(p.text for p in self.pages.get(stop - 1, ()))
+                        # Unmarked continuations need matching row structure on BOTH pages.
+                        def row_shape(line):
+                            if mode == "algorithm":
+                                return bool(re.match(r"^\s*\d+[:.)]\s+\S", line))
+                            return len(re.findall(r"(?<!\w)[+-]?\d+(?:\.\d+)?%?", line))
+                        tail = [row_shape(line) for line in prior.splitlines() if line.strip()][-2:]
+                        head = [row_shape(line) for line in text.splitlines() if line.strip()][:2]
+                        continuous = (len(head) == len(tail) == 2 and len(set(tail + head)) == 1
+                                      and head[0] >= (1 if mode == "algorithm" else 2))
+                        if not (continuous or re.search(r"(?im)^\s*(?:continued\b|续表|续算法|接上页)", text)
+                                or identifier and re.search(r"(?im)^\s*" + re.escape(identifier[0])
+                                                            + r"(?![\da-z])", text)):
+                            break
+                        stop += 1
+            end = min(stop, self.count)
             anchor = start
             if mode == "section":
                 # A PDF bookmark can land on the page before the printed heading.
                 needle = " ".join(label.casefold().split())
                 for p in range(start, end):
+                    check()
                     page_text = " ".join(part.text for part in self.pages.get(p, ()))
                     if needle in " ".join(page_text.casefold().split()):
                         anchor = p
                         break
             for page in range(start, end):
+                check()
                 priority = (abs(page-anchor), order)
                 parts = self.pages.get(page)
                 if not parts:
@@ -267,7 +294,7 @@ class Paper:
     def search(self, query, document_title=""):
         """Fuse heading hits and body hits. Keep definitions from the existing retriever."""
         search = expanded(query)
-        passages = self.index.research_passages(search, self.toc)
+        passages = self.index.research_passages(search, self.toc, limit=None)
         result = [dict(text=p.text, page=p.page, rects=p.rects) for p in passages]
         tokens = query_terms(search)
         design = bool(tokens & {"implementation", "architecture", "mechanism", "update", "evolution"})
@@ -284,7 +311,7 @@ class Paper:
         seen, objects = set(), set()
         for score, page, title in sorted(scored, key=lambda t: -t[0]):
             category = design_object(title) if discover else ""
-            if not category and ((not coverage and score < 0.7) or len(seen) >= 2):
+            if not category and not coverage and score < 0.7:
                 continue
             if page in seen or page not in self.pages or (category and category in objects):
                 continue

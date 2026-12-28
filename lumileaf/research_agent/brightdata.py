@@ -8,7 +8,6 @@ from .policy import Exhausted
 from .search import public_address
 
 SERVICE = "mcp.brightdata"
-MAX_PAGES = 3
 LINK = re.compile(r'https?://[^\s<>"\x27`，。；、！？「」《》（）]+', re.I)
 PRIVATE_PARAM = re.compile(r"token|secret|password|credential|signature|session|api[-_]?key|^(key|sig|auth|code)$", re.I)
 
@@ -23,8 +22,6 @@ def question_links(question):
         url = url.partition("#")[0]
         if url not in links:
             links.append(url)
-        if len(links) == MAX_PAGES:
-            break
     return links
 
 
@@ -45,7 +42,7 @@ def _page_data(raw):
     return page
 
 
-def fetch(url, options, check=lambda: None, charge=lambda: None):
+def fetch(url, options, check=lambda: None, charge=None, *, notice=lambda message: None):
     check()
     try:
         parsed = public_address(url)
@@ -54,13 +51,15 @@ def fetch(url, options, check=lambda: None, charge=lambda: None):
     except (ValueError, OSError):
         raise MCPError("请提供不含凭据、可公开访问的网页链接") from None
 
-    charge()
+    if charge:
+        charge()
     args = dict(url=url, format="markdown")
     parts = []
     title = ""
     with session(SERVICE, options, check) as (_, invoke):
         # The server splits long pages into 40k-character snapshots.
-        for index in range(3):
+        while True:
+            index = len(parts)
             check()
             try:
                 if index:
@@ -68,6 +67,7 @@ def fetch(url, options, check=lambda: None, charge=lambda: None):
                 page = _page_data(invoke("web_fetch", args).strip())
             except (Exhausted, MCPError):
                 if parts:
+                    notice("续读停止，网页仅部分展开")
                     break  # A failed continuation does not invalidate the first snapshot.
                 raise
             if not index and isinstance(page.get("title"), str):
@@ -76,8 +76,12 @@ def fetch(url, options, check=lambda: None, charge=lambda: None):
             cursor = page.get("next")
             if not isinstance(cursor, dict):
                 break
+            if charge is None:
+                notice("未分配续读额度，网页仅部分展开")
+                break
             snapshot, start = cursor.get("snapshot_id"), cursor.get("start")
             if not isinstance(snapshot, str) or not snapshot or type(start) is not int or start <= args.get("start", 0):
+                notice("续读位置无效，网页仅部分展开")
                 break
             args = dict(url=url, format="markdown", snapshot_id=snapshot, start=start)
     return title, "".join(parts).strip()
@@ -87,7 +91,7 @@ def read_pages(items, query, options, limit, send):
     """Keep SERP evidence on failure. Share each page across parallel research branches."""
     def charge():
         limit.before_dispatch()
-        limit.allowance.charge("searches")
+        limit.allowance.charge("searches", channel=SERVICE)
         send("trace", "调用工具 · MCP · Bright Data · web_fetch")
 
     results = []
@@ -99,9 +103,10 @@ def read_pages(items, query, options, limit, send):
             if url in seen:
                 continue
             seen.add(url)
-            if len(seen) <= MAX_PAGES:
+            if len(seen) <= limit.allowance.policy.get("max_web_reads", len(items)):
                 title, markdown = limit.allowance.search(
-                    url, [SERVICE, "web_fetch"], lambda: fetch(url, options, limit.before_dispatch, charge))
+                    url, [SERVICE, "web_fetch"], lambda: fetch(url, options, limit.before_dispatch, charge,
+                                                             notice=lambda msg: send("trace", msg)))
                 limit.before_dispatch()
                 item = dict(item, id=url, kind="web", url=url, original_url=url, level="原文",
                             title=title or item.get("title") or url, text=markdown,
@@ -112,8 +117,6 @@ def read_pages(items, query, options, limit, send):
             send("trace", "网页阅读 · 无效链接")
         if item.get("level"):
             results.append(item)
-        if len(results) >= 5:
-            break
     count = sum(row.get("level") == "原文" for row in results)
     send("trace", f"网页阅读 · Bright Data · {count} 条原文，{len(results) - count} 条搜索摘要")
     return results

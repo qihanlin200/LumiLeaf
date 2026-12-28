@@ -27,12 +27,12 @@ class DomainSkill:
 def validate_workflow(profile):
     if not isinstance(profile, dict) or set(profile) - set(WORKFLOW):
         raise ValueError("领域工作流配置无效")
-    minimum = profile.get("min_tasks", 2)
-    maximum = profile.get("max_tasks", 3)
+    minimum = profile.get("min_tasks", 1)
+    maximum = profile.get("max_tasks", minimum)
     supplements = profile.get("max_supplements", 1)
     if (type(minimum) is not int or type(maximum) is not int or
-            type(supplements) is not int or not 1 <= minimum <= maximum <= 5 or
-            not 0 <= supplements <= 3 or
+            type(supplements) is not int or not 1 <= minimum <= maximum or
+            supplements < 0 or
             profile.get("default_external_source", "academic") not in ("academic", "web")):
         raise ValueError("领域工作流范围无效")
 
@@ -170,7 +170,7 @@ def domain_skill_catalog(root=None):
                     for skill in discover_domain_skills(root).values())
 
 
-def load_domain_skill(skill_id, root=None, *, question=""):
+def load_domain_skill(skill_id, root=None, *, question="", budget=None):
     try:
         skill_name(skill_id)
     except ValueError:
@@ -184,7 +184,7 @@ def load_domain_skill(skill_id, root=None, *, question=""):
             manifest = data["manifest"]
             if manifest["id"] != skill_id:
                 continue
-            instructions = data["instructions"] or skills.instructions(data["document"], folder, question)
+            instructions = data["instructions"] or skills.instructions(data["document"], folder, question, budget=budget)
             return DomainSkill(skill_id, manifest["description"], manifest["when"],
                                manifest.get("workflow", {}), instructions)
         except (OSError, ValueError, TypeError):

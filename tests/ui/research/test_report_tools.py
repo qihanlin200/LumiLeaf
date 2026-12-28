@@ -18,7 +18,7 @@ from lumileaf.research_agent.storage import content_id
 from lumileaf.research_agent.report_design import design_report, sections
 from lumileaf.research_agent.operations import RunLimit, traced_model
 from lumileaf.research_agent.policy import Allowance
-from lumileaf.ui.report_charts import chart_svg, chart_widget
+from lumileaf.ui.report_charts import chart_html, chart_svg, chart_widget
 from lumileaf.ui.research_html import visual_report
 
 TABLE = "| 方法 | 平均时延 |\n|---|---|\n| 系统甲 | 24 ms【E1】 |\n| 系统乙 | 36 ms【E2】 |"
@@ -67,6 +67,7 @@ class ReportToolTests(unittest.TestCase):
         self.assertIn("N1-&gt;&gt;N0: 结果", html)
         for n in (1, 2):
             self.assertIn(f'href="#pr-b{n}"', html)
+            self.assertIn(f'id="pr-b{n}"', html)
             self.assertEqual(html.count(f'href="#e{n}"'), 1)
         self.assertEqual(html.count("甲方向乙方提交申请。"), 1)
         self.assertNotIn("双方收发顺序需要对照", html)
@@ -176,7 +177,9 @@ class ReportToolTests(unittest.TestCase):
         self.assertNotIn("13 条失败", html)
         self.assertIsNone(selected_chart("108 条成功、12 条失败", plan["figures"][0]))
         self.assertIsNone(selected_chart("成功 8%、失败 12%", dict(kind="bars", quotes=["成功 8", "失败 12"])))
-        self.assertIsNone(selected_chart("甲 -8，乙 12", dict(kind="bars", quotes=["甲 -8", "乙 12"])))
+        signed = selected_chart("甲 -8，乙 12", dict(kind="bars", quotes=["甲 -8", "乙 12"]))
+        self.assertEqual(signed["rows"], [("甲", "-8"), ("乙", "12")])
+        self.assertIsNone(selected_chart("甲 -8，乙 12", dict(kind="bars", quotes=["甲 8", "乙 12"])))
         self.assertIsNone(selected_chart("8 条成功、12 次失败", dict(
             kind="stack", quotes=["8 条成功", "12 次失败"])))
         self.assertIsNone(selected_chart(doc.replace("40%", "12%"), dict(kind="stack", column=3)))
@@ -264,6 +267,21 @@ class ReportToolTests(unittest.TestCase):
         self.assertTrue(widget.layout().itemAt(1).widget().renderer().isValid())
         chart["rows"][0] = ("<script>bad</script>", "24")
         self.assertNotIn("<script>", chart_svg(chart))
+
+    def test_long_chart_labels_and_descriptions_keep_the_complete_source(self):
+        label = "这里是名称很长的原文标签" * 5
+        rows = [(label, "-2.374829342105e-7"), ("测试", "8")]
+        svg = chart_svg(dict(title="变化", rows=rows, kind="bars", unit="ms"))
+        self.assertIn("-2.374829342105e-7ms", svg)
+        self.assertGreater(svg.count("<text "), 4)
+        html = chart_html(dict(title="步骤", rows=[(label, ""), ("结束", "")], kind="replay", unit=""))
+        self.assertIn(label, html)
+        self.assertIn('data-s="2"', html)
+        detail = "包含限定条件和反例的原文" * 20
+        html = chart_html(dict(kind="compare", items=[dict(label="甲", block=1, detail=detail)]))
+        self.assertIn('<details>', html)
+        self.assertIn(detail, html)
+        self.assertIn('href="#pr-b1"', html)
 
     def test_missing_chart_asset_preserves_original_table(self):
         with patch("lumileaf.ui.report_charts._script", side_effect=FileNotFoundError), \

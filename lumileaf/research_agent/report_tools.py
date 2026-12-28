@@ -1,5 +1,6 @@
 """Resolve selected charts and compile trusted report structures locally."""
 from collections import Counter
+import math
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ ASSETS = Path(__file__).resolve().parents[1] / "assets/report-tools"
 EXCERPT_FIGURES = ("overview", "compare", "timeline", "decision")
 METRIC_FIGURES = ("bars", "stack", "waffle", "trend", "dots")
 _FENCES = re.compile(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$")
-_NUMBER = re.compile(r"(\d{1,8}(?:\.\d{1,5})?)\s*(%|％|ms|s|秒|毫秒|MB|GB|次|条|个|篇|分|tokens?)?", re.I)
+_NUMBER = re.compile(r"([+\-−]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)\s*(%|％|ms|μs|µs|ns|s|毫秒|秒|KiB|MiB|GiB|KB|MB|GB|TB|MHz|GHz|Hz|mW|kWh|kW|W|kg|mg|km|mm|cm|m|g|次|条|个|篇|分|tokens?)?", re.I)
 
 
 def executable(name):
@@ -44,7 +45,7 @@ def figure_text(text):
 
 def _table_chart(lines, *, column=2, selected=False):
     cells = [line.strip().strip("|").split("|") for line in lines]
-    if not 3 <= len(cells) <= (102 if selected else 12) or column < 2 or column > len(cells[0]):
+    if len(cells) < 3 or column < 2 or column > len(cells[0]):
         return None
     if any(len(row) != len(cells[0]) for row in cells) or (not selected and len(cells[0]) != 2):
         return None
@@ -56,13 +57,18 @@ def _table_chart(lines, *, column=2, selected=False):
         name, value = row[0], row[column-1]
         name = CITATION.sub("", name).strip()
         match = _NUMBER.fullmatch(CITATION.sub("", value).strip())
-        if not match or not name or len(name) > 22 or not title or len(title) > 44:
+        if not match or not name or not title:
             return None
         unit = (match[2] or "").replace("％", "%")
-        if unit == "%" and float(match[1]) > 100:
+        raw = match[1].replace("−", "-")
+        if not math.isfinite(float(raw)) or (unit == "%" and float(raw) > 100):
             return None
         units.add(unit)
-        rows.append((name, match[1]))
+        rows.append((name, raw))
+    if any(float(value) < 0 for _, value in rows) and re.search(
+            r"时延|延迟|耗时|数量|次数|latency|duration|count", title, re.I) and not re.search(
+            r"变化|差值|增减|差异|偏差|delta|change|difference|Δ", title, re.I):
+        return None
     if len(units) != 1 or len({name for name, _ in rows}) != len(rows):
         return None
     if not selected and (len(rows) < 2 or not any(float(value) for _, value in rows)):
@@ -99,7 +105,7 @@ def _quoted_values(text, quotes):
         if not valid:
             return None
         label = (phrase[:match.start()] + phrase[match.end():]).strip(" ，、:：为")
-        if not re.fullmatch(r"[^\d|<>【】\n]{1,22}", label):
+        if not re.fullmatch(r"[^\d|<>【】\n]+", label):
             return None
         rows.append(f"|{label}|{match[0]}|")
     return _table_chart(rows, selected=True)
@@ -114,10 +120,10 @@ def metric_options(parts):
     for part in parts:
         for block in part["blocks"]:
             lines = _table_lines(block["text"])
-            if not lines or len(lines) > 102:
+            if not lines:
                 continue
             width = len(lines[0].strip().strip("|").split("|"))
-            for column in range(2, min(width, 100) + 1):
+            for column in range(2, width + 1):
                 chart = _table_chart(lines, column=column, selected=True)
                 if chart:
                     yield dict(block=block["id"], column=column, metric=chart["title"],
@@ -146,12 +152,12 @@ def selected_chart(text, fig):
         chart["rows"] = [rows[index]]
     elif len(rows) < 2 or not any(float(v) for _, v in rows):
         return None
+    elif kind == "stack" and any(float(v) < 0 for _, v in rows):
+        return None
     elif kind == "stack" and (chart["unit"] == "%" or re.search("[%％]", chart["title"])):
         if abs(sum(float(v) for _, v in rows)-100) > 1e-6:
             return None
-    elif kind == "trend" and not 3 <= len(rows) <= 24:
-        return None
-    elif kind == "dots" and len(rows) > 16:
+    elif kind == "trend" and len(rows) < 3:
         return None
     caption = fig.get("caption")
     if caption and chart["title"] != "原文数据" and chart["title"] not in caption:
@@ -187,13 +193,12 @@ def sources_chart(answer, evidence, allowed=None, *, minimum=3):
     if len(counts) < minimum:
         return None
     rows = []
-    for title, count in counts.most_common(8):
-        name = re.split("[:：]", " ".join(title.split()))[0]
-        name = name[:20].rstrip() + "…" if len(name) > 21 else name
+    for title, count in counts.most_common():
+        name = " ".join(title.split())
         if not name or name in {r[0] for r in rows}:
             return None
         rows.append((name, str(count)))
-    caption = "各论文引用片段数" + ("（前 8 篇）" if len(counts) > 8 else "")
+    caption = "各论文引用片段数"
     return dict(title=caption, rows=rows, unit="段")
 
 
@@ -207,6 +212,6 @@ def render_qmd(cli, document):
         env = {k: v for k, v in os.environ.items() if k.upper() in system or k.startswith("LC_")}
         env.update(HOME=work, XDG_CACHE_HOME=work, XDG_DATA_HOME=work, DENO_NO_UPDATE_CHECK="1")
         subprocess.run([cli, "render", "paper.qmd", "--no-execute"], cwd=work, env=env,
-                       timeout=35, check=True, capture_output=True,
+                       timeout=35 + math.ceil(len(document.encode()) / 100_000), check=True, capture_output=True,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return (root / "paper.html").read_text(encoding="utf-8")

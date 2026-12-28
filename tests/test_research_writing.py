@@ -7,6 +7,8 @@ from unittest.mock import Mock, patch
 from lumileaf.research_agent import capabilities
 from lumileaf.research_agent.nodes.summarize import writing_context
 from lumileaf.research_agent.operations import RunLimit
+from lumileaf.research_agent.policy import Allowance, resolve
+from lumileaf.research_agent.report_design import design_report, plan_report
 from lumileaf.research_agent.revisions import issue_context, patch_draft, review_issues
 from lumileaf.research_agent.service import prepare_run
 from lumileaf.research_agent.workflow import execute, writing_config
@@ -64,6 +66,113 @@ class WritingTests(TestCase):
         self.assertNotIn("opaque-doc", body)
 
 
+class VisualPlanningTests(TestCase):
+    def setUp(self):
+        self.run = dict(policy=resolve(), question="比较两种策略")
+        self.state = dict(tasks=[dict(answer="甲比乙快【E1】", refs=[1])])
+        self.evidence = [dict(title="测试", kind="text", text="甲与乙的测试数据")]
+        self.chapter = dict(heading="耗时", focus="比较同口径耗时", refs=[1], visual="bars")
+        self.call = Mock(return_value=json.dumps(dict(chapters=[self.chapter])))
+        self.limit = RunLimit()
+
+    def plan(self, **config):
+        return plan_report(self.run, self.state, self.evidence, self.limit, Mock(), self.call, config)
+
+    def test_plan_respects_permissions_stop_and_reserves_delivery_calls(self):
+        self.run["policy"] = resolve(dict(skills=[]))
+        self.assertEqual(self.plan(), [])
+        self.run["policy"] = resolve(dict(local_tools=["local.mer"]))
+        self.assertEqual(self.plan(max_input_tokens=36), [])
+        self.limit.finish.set()
+        self.assertEqual(self.plan(), [])
+        self.limit.finish.clear()
+        self.limit.allowance = Allowance(self.run["policy"], dict(model_calls=32))
+        self.assertEqual(self.plan(), [])
+        self.call.assert_not_called()
+        self.limit.allowance = Allowance(self.run["policy"], dict(model_calls=31))
+        self.assertEqual(self.plan()[0]["visual"], "prose")
+        self.assertNotIn("bars", json.loads(self.call.call_args.args[1])["visuals"])
+
+    def test_outline_uses_all_records_and_complete_text_when_they_fit(self):
+        self.state["tasks"] = [dict(title=str(i), answer="发现" * 400 + "末尾") for i in range(15)]
+        self.state["questions"] = [dict(finding="问题" * 200 + "末尾") for _ in range(17)]
+        self.evidence *= 30
+        self.evidence[-1] = dict(title="题" * 180, text="证据" * 500 + "末尾")
+        chapter = dict(self.chapter, refs=list(range(1, 31)), focus="条件" * 80)
+        self.call.return_value = json.dumps(dict(chapters=[chapter] * 11))
+        self.assertEqual(len(self.plan(context_window=128000)), 11)
+        data = json.loads(self.call.call_args.args[1])
+        self.assertEqual([len(data[k]) for k in ("findings", "questions", "evidence")], [15, 17, 30])
+        self.assertTrue(data["findings"][-1]["finding"].endswith("末尾"))
+        self.assertTrue(data["questions"][-1]["finding"].endswith("末尾"))
+        self.assertEqual(data["evidence"][-1]["excerpt"], self.evidence[-1]["text"])
+
+    def test_outline_budget_counts_json_and_preserves_late_reference_numbers(self):
+        self.evidence = [dict(title="图文", text='测"试' * 50) for _ in range(45)]
+        self.state["questions"] = [dict(finding="优先核查", refs=[45])]
+        self.call.return_value = json.dumps(dict(chapters=[dict(self.chapter, refs=[45])]))
+        self.assertTrue(self.plan(max_input_tokens=1300))
+        system, text = self.call.call_args.args
+        self.assertLessEqual(len((system + text).encode()), (1300 - 32) * 3)
+        entries = json.loads(text)["evidence"]
+        self.assertEqual(entries[0]["ref"], 45)
+        self.assertLess(len(entries), 45)
+        self.call.return_value = json.dumps(dict(chapters=[dict(self.chapter, refs=[44])]))
+        self.assertEqual(self.plan(max_input_tokens=1300), [])
+
+    def test_long_task_does_not_displace_the_original_or_cut_an_answer(self):
+        self.state["tasks"][0]["answer"] = "长任务" * 3000
+        self.assertTrue(self.plan(max_input_tokens=1300))
+        data = json.loads(self.call.call_args.args[1])
+        self.assertEqual(data["findings"], [])
+        self.assertEqual(data["evidence"][0]["excerpt"], self.evidence[0]["text"])
+
+    def test_bad_outline_is_optional_and_never_supplies_unknown_sources(self):
+        for item in [dict(refs=[2]), dict(refs=[True]), dict(focus="<script>"), dict(heading="【E1】")]:
+            self.call.return_value = json.dumps(dict(chapters=[dict(self.chapter, **item)]))
+            self.assertEqual(self.plan(), [])
+        self.call.side_effect = TimeoutError
+        self.assertEqual(self.plan(), [])
+        self.state["final_reviews"] = [dict(verdict="REWORK")]
+        self.call.reset_mock()
+        self.assertEqual(self.plan(), [])
+        self.call.assert_not_called()
+
+    def test_delivery_only_shares_visual_intent_from_approved_chapters(self):
+        answer = "结论【E1】\n\n## 耗时\n\n|对象|时延|\n|---|---|\n|甲|2 ms【E1】|\n|乙|4 ms【E1】|"
+        layout = Mock(return_value=json.dumps(dict(figures=[dict(block=2, kind="bars", column=2)])))
+        outline = self.plan() + [dict(self.chapter, heading="已移除的内容")]
+        result = design_report(answer, self.run, self.evidence, self.limit, Mock(), layout, {},
+                               cited=[1], outline=outline)
+        sent = json.loads(layout.call_args.args[1])
+        self.assertEqual(sent["outline"], [dict(heading="耗时", visual="bars")])
+        self.assertEqual(sent["sections"][1]["blocks"][0]["text"], answer.split("\n\n")[-1])
+        self.assertEqual(result["plan"]["figures"][0]["kind"], "bars")
+
+    def test_changed_heading_uses_only_approved_block_ids_for_visual_suggestions(self):
+        answer = "研究范围\n\n## 新标题\n\n同条件对比【E1】\n\n另有观察【E2】"
+        layout = Mock(return_value='{"engine":"native"}')
+        design_report(answer, self.run, self.evidence, self.limit, Mock(), layout, {},
+                      cited=[1], outline=self.plan() + [dict(self.chapter, refs=[2], visual="compare")])
+        sent = json.loads(layout.call_args.args[1])
+        self.assertEqual(sent["candidates"], {"bars": [2]})
+        self.assertNotIn("耗时", layout.call_args.args[1])
+
+    def test_approved_table_supplies_verbatim_items_despite_invalid_layout_options(self):
+        table = "|阶段|变化|\n|---|---|\n|准备|尚未开放【E1】|\n|试点|开放一周【E1】|"
+        request = dict(groups=[dict(start=999)], figures=[dict(block=1, kind="timeline", from_table=True)])
+        def design(text):
+            return design_report(text, self.run, self.evidence, self.limit, Mock(),
+                                 Mock(return_value=json.dumps(request)), {})["plan"]
+        result = design(table)
+        self.assertEqual(result["groups"], [])
+        self.assertEqual(result["figures"][0]["items"], [
+            dict(block=1, label="准备", detail="尚未开放"), dict(block=1, label="试点", detail="开放一周")])
+        for invalid in (table.replace("阶段", "阶段|编号"), table.replace("尚未", "尚【E1】未"),
+                        table.replace("试点", ""), "正文\n" + table):
+            self.assertEqual(design(invalid)["figures"], [])
+
+
 class GroupedReviewTests(TestCase):
     def setUp(self):
         self.state = dict(purpose="apply", requirements=[], contract={}, final_reviews=[{}],
@@ -102,15 +211,26 @@ class GroupedReviewTests(TestCase):
                 call = Mock(return_value="{}")
                 self.assertIsNone(patch_draft(state, "", {1}, call))
                 call.assert_called_once()
+                receipt, = state.pop("revision_history")
+                self.assertEqual(receipt["blocks"], [])
+                self.assertEqual(set(receipt["failed"]), {"B2"})
                 self.assertEqual(state, original)
 
     def test_local_copy_skips_editor_and_sends_revised_text_to_layout(self):
         calls, audits, designs = [], [], []
+        outlines, writers = [], []
         def model(config, key, messages, **kwargs):
             system, prompt = (m["content"] for m in messages)
             calls.append(config.get("reasoning_effort"))
+            if "综合子任务结果" in system:
+                self.assertEqual(config.get("thinking"), {"type": "disabled"})
             if system.startswith("你是 Answer Layout"):
-                designs.append(json.loads(prompt))
+                data = json.loads(prompt)
+                if "visuals" in data:
+                    outlines.append(data)
+                    return json.dumps(dict(chapters=[dict(heading="更新条件", focus="对比成功与失败",
+                                                          refs=[1], visual="decision")]))
+                designs.append(data)
                 return json.dumps(dict(engine="native", groups=[dict(start=1, style="lead")]))
             if "仅定位用户" in system:
                 return json.dumps(dict(source="library", purpose="apply"))
@@ -120,6 +240,7 @@ class GroupedReviewTests(TestCase):
                 return json.dumps(dict(action="finish", updates=[
                     dict(id=1, finding="保留旧版本", status="足够", refs=[1])]))
             if "综合子任务结果" in system:
+                writers.append(prompt)
                 return "\n\n".join(self.state["draft_blocks"])
             if "独立审查最终草稿" in system:
                 audits.append(json.loads(prompt))
@@ -136,7 +257,13 @@ class GroupedReviewTests(TestCase):
         events = Mock()
         status, answer = execute(run, sources, FLASH, "", "dark", RunLimit(), events, model=model)
         self.assertEqual(status, "已完成", answer)
-        self.assertEqual(calls, [None] + ["low"] * 4 + [None])
+        self.assertEqual(calls, [None, "low", "low", None, None, "low", None])
+        self.assertEqual(len(outlines), 1)
+        self.assertIn("更新失败保留旧版本", outlines[0]["evidence"][0]["excerpt"])
+        self.assertIn("对比成功与失败", writers[0])
+        self.assertIn("decision", writers[0])
+        self.assertNotIn("outline", designs[0])  # The revised text has no matching heading.
+        self.assertNotIn("对比成功与失败", json.dumps(audits, ensure_ascii=False))
         self.assertEqual(len(designs), 1)
         self.assertEqual([b["text"] for part in designs[0]["sections"] for b in part["blocks"]],
                          answer.split("\n\n"))

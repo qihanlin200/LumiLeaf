@@ -50,6 +50,17 @@ def decision_guide(state):
                 '严格区分直接支持、间接支持、冲突和待核验，只评已执行任务。'
                 '对照原文区分图示、案例和实验，核对版本、指标、条件和反例。'
                 '必要时用 hypothesis、alternative、test 区分解释，勿由总体增益推断单项因果。')
+    if (state.get("combined_reading") and article_task(state) and not state.get("conflicts")
+            and not state.get("supplement_count") and not state.get("missed_query")):
+        return (
+            '此次只交付证据判断，后续另有写作和独立审查。每个问题用一条紧凑的 update，'
+            '在 finding 保留决定性事实、对照、量纲和限制，refs 紧贴直接证据，反例列入 against。'
+            '同一证据支持多项时复用编号，避免复述。工程建议可用 proposal 和 rationale。'
+            '多步机制只对关键接口、失败或参数条件附 mechanisms，不逐段转录。'
+            '材料足够时同时返回 solution={"answer":"一句判断","route":"从依据到结论的关键步骤",'
+            '"refs":[1]}，其中 refs 取实际使用的原文。保留用户要求的具体场景、'
+            '适用条件及不能推出的结论。算式只核算一次。示例展开、演练及验收表留给写作。'
+            '有实质缺口时仍按规则补查。')
     if article_task(state):
         guide = (
             '材料足够时用完整外层对象返回，updates 仍按前述规则填写。'
@@ -76,7 +87,7 @@ def initialize(state, run, plan, *, fixed_comparison=False):
     premises = premises if isinstance(premises, list) else []
     state.setdefault("frame", dict(
         decision=clean(frame.get("decision")) or state.get("delivery", {}).get("outcome") or run["question"],
-        assumptions=[clean(p) for p in premises[:4] if clean(p)],
+        assumptions=[clean(p) for p in premises if clean(p)],
         inventory=inventory_requested(run),
         documents=list(state.get("documents", [])),
     ))
@@ -169,7 +180,7 @@ def apply_updates(state, result, evidence, visible, review):
         return
     originals = {n for n in visible if level(evidence[n-1]) == "原文"}
     touched = set()
-    for row in entries[:16]:
+    for row in entries:
         if not isinstance(row, dict):
             continue
         if paper_only(state, row, "question", "unknown", "effect") and row.get("withdraw") is not True:
@@ -179,7 +190,7 @@ def apply_updates(state, result, evidence, visible, review):
         number, goal = row.get("id"), row.get("goal")
         if number is None:
             question = clean(row.get("question"))
-            if not question or type(goal) is not int or goal not in goals or len(questions) >= 16:
+            if not question or type(goal) is not int or goal not in goals:
                 continue
             previous = next((q for q in questions if q["question"] == question and q["goal"] == goal), None)
             if not previous:

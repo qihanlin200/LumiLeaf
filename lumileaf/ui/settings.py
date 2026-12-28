@@ -411,7 +411,7 @@ def build_settings(window):
     pages.addWidget(search)
 
     from lumileaf.ui.connectors import build_connectors
-    connectors, connector_cards = settings_page("连接器", "连接本地 Codex 技能，或让 Codex 调用 LumiLeaf。")
+    connectors, connector_cards = settings_page("连接器")
     panel.refresh_connectors = build_connectors(window, connector_cards)
     pages.addWidget(connectors)
     model_ready = False
@@ -485,6 +485,36 @@ def build_model_settings(window, panel, form, job_type):
     actions.addWidget(picker, 1); actions.addWidget(add); actions.addWidget(remove)
     form.addRow("已保存模型", actions); form.addRow("配置名称", name)
     form.addRow("API 基础地址（包含 /v1）", endpoint); form.addRow("模型名称", model); form.addRow("API Key", key)
+    context_window = QSpinBox()
+    context_window.setObjectName("ModelContextWindow")
+    context_window.setRange(0, 2147483647)
+    context_window.setSpecialValueText("未指定，优先尝试完整输入")
+    context_window.setToolTip("按模型的上下文总量填写，研究时会预留输出空间。填 0 表示未指定。")
+    form.addRow("上下文窗口（tokens）", context_window)
+
+    reasoning = {}
+    effort = QHBoxLayout()
+    effort.setContentsMargins(0, 0, 0, 0)
+    for stage, label in (("plan", "规划"), ("decision", "判断"), ("writing", "写作"), ("audit", "审核")):
+        combo = Dropdown()
+        combo.setObjectName("ResearchReasoning_" + stage)
+        combo.setToolTip("仅对支持推理强度的 DeepSeek Flash 配置生效")
+        for text, value in (("自动", ""), ("低", "low"), ("高", "high"), ("最高", "max")):
+            combo.addItem(text, value)
+        effort.addWidget(QLabel(label))
+        effort.addWidget(combo, 1)
+        reasoning[stage] = combo
+    form.addRow("研究推理强度", effort)
+
+    def show_window(profile):
+        choices = profile.get("stage_reasoning", {})
+        for stage, combo in reasoning.items():
+            combo.setCurrentIndex(max(0, combo.findData(choices.get(stage, ""))))
+        value = next((profile[k] for k in ("context_window", "context_length", "max_context_tokens")
+                      if type(profile.get(k)) is int and profile[k] > 0), 0)
+        context_window.setValue(min(value, context_window.maximum()))
+
+    show_window(window.config)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
     buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存配置")
     buttons.button(QDialogButtonBox.StandardButton.Save).setObjectName("SettingsSaveButton")
@@ -507,17 +537,33 @@ def build_model_settings(window, panel, form, job_type):
         nonlocal dirty
         dirty = True
 
+    context_window.valueChanged.connect(mark_dirty)
+    for combo in reasoning.values():
+        combo.currentIndexChanged.connect(mark_dirty)
     for field in (name, endpoint, model, key):
         field.textChanged.connect(mark_dirty)
 
     def stash():
         profile = draft["profiles"][selected[0]]
         profile.update(name=name.text().strip() or "未命名模型", endpoint=endpoint.text().strip(), model=model.text().strip())
+        for field in ("context_window", "context_length", "max_context_tokens"):
+            profile.pop(field, None)
+        if context_window.value():
+            profile["context_window"] = context_window.value()
+        choices = profile.pop("stage_reasoning", {}).copy()
+        for stage, combo in reasoning.items():
+            if combo.currentData():
+                choices[stage] = combo.currentData()
+            else:
+                choices.pop(stage, None)
+        if choices:
+            profile["stage_reasoning"] = choices
         secrets[profile["id"]] = key.text()
         picker.setItemText(selected[0], profile["name"])
     def show_profile(index):
         mark_dirty()
         selected[0] = index; profile = draft["profiles"][index]
+        show_window(profile)
         name.setText(profile["name"]); endpoint.setText(profile["endpoint"]); model.setText(profile["model"])
         try:
             secret = secrets.get(profile["id"])

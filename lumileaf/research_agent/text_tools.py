@@ -13,14 +13,12 @@ _plot_lock = Lock()
 
 
 def chart(text, delimiter=",", question=""):
-    if len(text) > 500_000:
-        raise ValueError("数据文件超过 50 万字符")
     reader = csv.reader(StringIO(text), delimiter=delimiter, strict=True)
     header = next(reader, [])
     rows = [row for row in reader if row]
-    if (not 2 <= len(header) <= 64 or len(set(header)) != len(header)
-            or not 1 <= len(rows) <= 200 or any(len(row) != len(header) for row in rows)):
-        raise ValueError("需要表头、标签列和 1 至 200 行等宽数据")
+    if (len(header) < 2 or len(set(header)) != len(header)
+            or not rows or any(len(row) != len(header) for row in rows)):
+        raise ValueError("需要表头、标签列和等宽数据")
     columns = {}
     for name, values in zip(header[1:], list(zip(*rows))[1:]):
         try:
@@ -33,7 +31,10 @@ def chart(text, delimiter=",", question=""):
         raise ValueError("没有完整的数值列")
     axis = next((n for n in columns if n.casefold() in question.casefold()), next(iter(columns)))
     values = columns[axis]
-    labels = [row[0][:20] for row in rows]
+    labels = [row[0] for row in rows]
+    # At the actual canvas resolution use min/max envelopes for dense series.
+    width = 7 * 120
+    stride = max(1, math.ceil(len(values) / (width // 3)))
     with _plot_lock:
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -44,7 +45,14 @@ def chart(text, delimiter=",", question=""):
         fig = Figure(figsize=(7, 3.4), dpi=120, layout="constrained")
         canvas = FigureCanvasAgg(fig)
         ax = fig.subplots()
-        ax.bar(range(len(rows)), values, color="#147d92")
+        if stride == 1:
+            ax.bar(range(len(rows)), values, color="#147d92")
+        else:
+            starts = range(0, len(values), stride)
+            groups = [values[i:i+stride] for i in starts]
+            ax.vlines(starts, list(map(min, groups)), list(map(max, groups)), color="#147d92")
+            ax.scatter(starts, [sum(g)/len(g) for g in groups], s=3, color="#147d92")
+            ax.set_title("Min / mean / max", fontfamily=family)
         ticks = range(0, len(rows), math.ceil(len(rows) / 10))
         ax.set_xticks(list(ticks), [labels[i] for i in ticks], rotation=25, ha="right",
                       fontfamily=family, parse_math=False)
@@ -54,7 +62,8 @@ def chart(text, delimiter=",", question=""):
         canvas.print_png(output)
         fig.clear()
     return dict(chart_png=base64.b64encode(output.getvalue()).decode("ascii"),
-                calculated=f"{header[0][:50]} / {axis[:50]}，{len(rows)} 个数据点，范围 {min(values):g} 至 {max(values):g}")
+                calculated=f"{header[0][:50]} / {axis[:50]}，{len(rows)} 个数据点，范围 {min(values):g} 至 {max(values):g}"
+                + (f"；按每 {stride} 行展示最小值、均值、最大值" if stride > 1 else ""))
 
 
 def check_design(text):
@@ -88,30 +97,39 @@ def article_text(html):
     return "\n".join(lines)
 
 
-def similar_titles(titles):
+def similar_titles(titles, *, threshold=90, check=lambda: None):
     from rapidfuzz import fuzz
-    if not 2 <= len(titles) <= 300 or any(len(t) > 512 for t in titles):
-        raise ValueError("需要 2 至 300 个题名，每个不超过 512 字符")
+    if len(titles) < 2 or not 0 < threshold <= 100:
+        raise ValueError("请提供至少两个题名及有效相似度阈值")
     keys = [re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", t).casefold()) for t in titles]
     pairs = []
+    lengths = {}
     for i, key in enumerate(keys):
+        check()
         if not key:
             continue
-        for j in range(i):
-            score = fuzz.ratio(keys[j], key, score_cutoff=90)
-            if score:
-                pairs.append((score, j, i))
+        for length, group in lengths.items():
+            # A perfect match of the shorter title must still reach the threshold.
+            if 200 * min(length, len(key)) < threshold * (length + len(key)):
+                continue
+            for j in group:
+                score = fuzz.ratio(keys[j], key, score_cutoff=threshold)
+                if score:
+                    pairs.append((score, j, i))
+        lengths.setdefault(len(key), []).append(i)
     pairs.sort(key=lambda pair: -pair[0])
     return [dict(first=titles[j], second=titles[i], similarity=round(score, 1))
-            for score, j, i in pairs[:20]]
+            for score, j, i in pairs]
 
 
 def bibliography(text):
     import bibtexparser
-    if len(text) > 200_000 or text.count("@") > 500:
-        raise ValueError("题录过大，请分批解析")
-    parser = bibtexparser.bparser.BibTexParser(ignore_nonstandard_types=False)
-    records = parser.parse(text).entries
+    starts = [m.start() for m in re.finditer(r"(?m)^\s*@\w+\s*[{(]", text)]
+    cuts = [0] if re.search(r"(?i)@string\b", text) else [0, *starts[500::500]]
+    records = []
+    for start, end in zip(cuts, cuts[1:] + [len(text)]):
+        parser = bibtexparser.bparser.BibTexParser(ignore_nonstandard_types=False)
+        records.extend(parser.parse(text[start:end]).entries)
     if not records:
         raise ValueError("未找到有效的 BibTeX 条目")
     return [{k: " ".join(str(row[k]).split()) for k in

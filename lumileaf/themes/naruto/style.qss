@@ -14,7 +14,6 @@ QLabel#PanelTitle { color: #f5e5c8; }
 QPushButton#Primary, QPushButton#Quiet[analysisAction="true"] { background: #91492f; border-color: #b9704a; color: #fff0d8; font-weight: 600; }
 QPushButton#Primary:hover, QPushButton#Quiet[analysisAction="true"]:hover { background: #ab5838; }
 QPushButton#Primary:disabled { background: #4c3b30; border-color: #5b493b; color: #ab977e; }
-QListWidget#PaperList::item:selected { background: #653c28; border-color: #916244; color: #fff0d8; }
 QTabBar::tab { background: #2e281e; border: 1px solid #4e4435; border-radius: 4px; }
 QTabBar::tab:selected { background: #91492f; border-color: #b9704a; color: #fff0d8; }
 QPushButton#AnalysisViewButton { background: #2e281e; border-color: #66553f; color: #c9bba7; }

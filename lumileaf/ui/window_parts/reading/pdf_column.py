@@ -3,12 +3,13 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSizePo
 from PySide6.QtCore import Qt
 
 from lumileaf.ui.elided_label import ElidedLabel
-from lumileaf.ui.pdf import ContinuousPDF
 from lumileaf.ui.work_rail import menu_symbol_icon
 
 
 class PdfColumnMixin:
     def build_pdf_column(self, button, header):
+        from lumileaf.ui.pdf import ContinuousPDF
+
         reader = QWidget(); reader.setObjectName("ReaderPanel")
         reader.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         rl = QVBoxLayout(reader); rl.setContentsMargins(0, 0, 0, 0); rl.setSpacing(0)

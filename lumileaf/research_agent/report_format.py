@@ -9,6 +9,52 @@ _SECTION = re.compile(r"^(?:第[一二三四五六七八九十百\d]+[章节]|[�
                       r"[（(][一二三四五六七八九十\d]+[）)]|\d{1,2}[、.)](?!\d))\s*")
 
 
+# Match a standalone instruction only. A named new topic must keep its own title.
+_REPEAT = re.compile(
+    r"(?:请(?:帮我)?|帮我|麻烦(?:你)?)?(?:重新|再次?|继续)(?:做(?:一次)?|进行(?:一次)?)?"
+    r"(?:研究|调研)(?:一下|一次|一遍)?(?:上(?:一|个|一个)(?:问题|主题|课题))?(?:吧|谢谢)?[。！？!?]*"
+)
+
+
+def report_title(run, runs=()):
+    """Resolve a repeat request for display without rewriting the conversation."""
+    def is_repeat(text):
+        return _REPEAT.fullmatch("".join(text.split()))
+
+    question = run["question"]
+    if not is_repeat(question):
+        return question
+
+    # Use the report's own position, even when reopening it after later turns.
+    end = next((i for i, item in enumerate(runs) if item is run or
+                (run.get("id") and item.get("id") == run["id"])), 0)
+    for i in range(end - 1, -1, -1):
+        prior = runs[i]
+        if prior.get("session_id", "default") != run.get("session_id", "default"):
+            continue
+        if prior.get("project_id", run.get("project_id")) != run.get("project_id"):
+            continue
+        state = prior.get("workflow") or {}
+        if not (state.get("mode") == "research" or state.get("presentation_skill") == "research_card"
+                or state.get("tasks") or state.get("publication") or prior.get("force_research")):
+            continue
+        title = prior.get("question", "").strip()
+        if title and not is_repeat(title):
+            return title
+
+    # Standalone exports and legacy records may only have the resolved scope.
+    state = run.get("workflow") or {}
+    for key in ("subject", "goal"):
+        value = state.get(key)
+        if isinstance(value, str) and value.strip() and not is_repeat(value):
+            return " ".join(value.split())
+    for message in reversed(run.get("conversation") or []):
+        text = message.get("content")
+        if message.get("role") == "user" and isinstance(text, str) and text.strip() and not is_repeat(text):
+            return text.strip()
+    return "研究报告"
+
+
 def section_title(number, title):
     return f"{number:02d}  {clean_heading(title)}"
 

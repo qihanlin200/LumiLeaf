@@ -124,7 +124,11 @@ class ConversationTests(unittest.TestCase):
         records = [dict(id=str(i), status="已完成", question=str(i), answer="答【E2】",
                         history="old nested history") for i in range(25)]
         messages = recent_messages(self.space, records, set())
-        self.assertEqual(len(messages), 16)
+        self.assertEqual(len(messages), 50)
+        short = recent_messages(self.space, records, set(), budget=90)
+        self.assertLess(len(short), len(messages))
+        self.assertEqual(short[-2:], messages[-2:])
+        self.assertLessEqual(sum(len(m["content"].encode()) for m in short), 90)
         self.assertNotIn("nested", str(messages))
         self.assertNotIn("【E2】", str(messages))
         records[-1]["answer"] = "开头" + "a"*9000 + "末尾"

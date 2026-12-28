@@ -46,14 +46,25 @@ class RunLimit:
         self._timing_lock = Lock()
         self._requests = []
         self._milestones = {}
+        self._latency = {}
 
-    def record_call(self, start, first, audit, side, failed, usage=None, *, effort=None):
+    def timeout(self, channel, default):
+        self.check()
+        with self._timing_lock:
+            target = self._latency.get(channel, default / 2) * 2
+        return max(0.01, min(max(1, target), self.deadline - monotonic()))
+
+    def observed(self, channel, elapsed):
+        with self._timing_lock:
+            self._latency[channel] = (self._latency.get(channel, elapsed) + elapsed) / 2
+
+    def record_call(self, start, first, audit, side, failed, usage=None, *, effort=None, stage=None):
         with self._timing_lock:
             self._requests.append(dict(start_ms=round((start - self.started) * 1000),
                                        elapsed_ms=round((monotonic() - start) * 1000),
                                        first_ms=None if first is None else round((first - start) * 1000),
                                        audit=audit, side=side, failed=failed, usage=dict(usage or {}),
-                                       reasoning_effort=effort or "default"))
+                                       stage=stage or ("audit" if audit else "subtask"), reasoning_effort=effort or "default"))
 
     def timing(self, stage):
         with self._timing_lock:
@@ -62,11 +73,38 @@ class RunLimit:
             return dict(elapsed_ms=elapsed, stages=dict(self._milestones), requests=list(self._requests),
                         page_cache=self.papers.statistics())
 
-    def time_for(self, calls):
-        # A soft estimate for optional work only. Hard cancellation stays in check().
+    def extend(self, seconds):
+        """Only the desktop's explicit user action can extend an unconfigured deadline."""
+        if (not getattr(self, "can_extend", False) or type(seconds) is not int or seconds <= 0
+                or self.finish.is_set() or self.is_set() or not self.authorized()):
+            return False
+        self.deadline += seconds
+        return True
+
+    def worker_count(self, maximum):
         with self._timing_lock:
-            samples = [r["elapsed_ms"] for r in self._requests if not r["failed"] and not r["side"]]
-        return not samples or (self.deadline - monotonic()) * 1000 >= calls * median(samples)
+            rows = [r for r in self._requests if r["stage"] == "subtask"]
+        if not rows:
+            return maximum
+        latest = rows[-maximum:]
+        typical = median(r["elapsed_ms"] for r in rows)
+        if any(r["failed"] for r in latest) or (typical and median(r["elapsed_ms"] for r in latest) > 2 * typical):
+            return max(1, maximum // 2)
+        return maximum
+
+    def time_for(self, calls):
+        with self._timing_lock:
+            rows = [r for r in self._requests if not r["failed"] and not r["side"]]
+        if not rows:
+            return not self.is_set()
+        typical = median(r["elapsed_ms"] for r in rows)
+        def estimate(stage):
+            values = [r["elapsed_ms"] for r in rows if r["stage"] == stage]
+            return median(values) if values else typical
+        stages = ["audit"] * getattr(self, "audit_batches", 1) + ["writing"]
+        cost = sum(estimate(stage) for stage in stages[:calls])
+        cost += max(0, calls - len(stages)) * estimate("decision")
+        return (self.deadline - monotonic()) * 1000 >= cost
 
     def steer(self, focus):
         with self._focus_lock:
@@ -103,17 +141,23 @@ def find_passages(source, question, limit):
         return limit.papers.lookup(source, question, limit)[0]
     query = query_terms(question)
     scored = []
+    # Keep paragraph starts as stable source positions, including intervening blank lines.
     lines = source["text"].splitlines()
-    for index in range(0, len(lines), 6):
+    boundaries = [0]
+    for i in range(1, len(lines)):
+        if (not lines[i-1].strip() or re.match(r"^\s*(?:#{1,6} |第.+[章节]|[-*] |\d+\.\s)", lines[i])
+                or (i - boundaries[-1] >= 6 and re.search(r"[。！？.!?]\s*$", lines[i-1]))):
+            boundaries.append(i)
+    for index, end in zip(boundaries, boundaries[1:] + [len(lines)]):
         limit.check()
-        block = "\n".join(lines[index:index + 6])
+        block = "\n".join(lines[index:end]).strip()
         score = len(query.intersection(terms(block)))
         if score and asks_for_definition(question) and DEFINITION_CUE.search(block):
             score *= 3
         if score:
             scored.append((score, dict(text=block, line=index + 1)))
     scored.sort(key=lambda entry: entry[0], reverse=True)
-    return [entry for _, entry in scored[:6]]
+    return [entry for _, entry in scored]
 
 
 def local_passages(sources, query, limit, emit, *, named=None, selected=None, request=None):
@@ -155,15 +199,16 @@ def academic_terms(text):
     return {term for term in terms(text) if len(term) > 1 and term not in generic}
 
 
-def search_academic(query):
+def search_academic(query, *, maximum=16, offset=0, timeout=5):
     keywords = academic_terms(query)
     if not keywords:
         log.info("Crossref 检索跳过：查询中无有效关键词")
         return []
     started = monotonic()
-    log.info("Crossref 检索请求：查询 {}，上限 16 条", preview(query, 200))
-    response = httpx.get("https://api.crossref.org/works", timeout=5, params={
-        "query.bibliographic": query, "rows": 16,
+    log.info("Crossref 检索请求：查询 {}，上限 {} 条", preview(query, 200), maximum)
+    response = httpx.get("https://api.crossref.org/works", timeout=timeout, params={
+        **({"offset": offset} if offset else {}),
+        "query.bibliographic": query, "rows": maximum,
         "select": "DOI,title,container-title,published,link",
     })
     log.info("Crossref HTTP 响应：{}，{} 字节，用时 {:.2f} 秒", response.status_code,
@@ -191,7 +236,7 @@ def search_academic(query):
     unique = {}
     for _, entry in sources:
         unique.setdefault(entry["id"].lower(), entry)
-    result = list(unique.values())[:4]
+    result = list(unique.values())[:maximum]
     log.info("Crossref 返回：{} 条；题名 {}", len(result),
              [preview(item["title"], 100) for item in result])
     return result
@@ -260,7 +305,8 @@ class _OptionalStop:
         return self.limit.is_set() or self.limit.finish.is_set() or monotonic() >= self.limit.deadline - 2
 
 
-def traced_model(model, config, key, messages, stream, limit, emit, *, audit=False, side=False, optional=False):
+def traced_model(model, config, key, messages, stream, limit, emit, *, audit=False, side=False, optional=False,
+                 reconnect=True, stage=None):
     """One trace entry per attempt. Never replay a request after any output arrives."""
     reserve = 3 if side else (0 if audit else int(getattr(limit, "reserve_review", 0)))
     cancel = _OptionalStop(limit) if optional else limit
@@ -290,15 +336,21 @@ def traced_model(model, config, key, messages, stream, limit, emit, *, audit=Fal
         error = ""
         try:
             result = model(config, key, messages, on_chunk=capture, cancel=cancel, **options)
+            if hasattr(limit, "observe_input"):
+                limit.observe_input(messages, usage)
             return result
         except Exception as exc:
-            if isinstance(exc, ModelContextLimitError) and chunks:
-                exc.partial_output = True
+            if isinstance(exc, ModelContextLimitError):
+                if chunks:
+                    exc.partial_output = True
+                elif hasattr(limit, "observe_input"):
+                    limit.observe_input(messages, usage, exc)
             error = model_error(exc, config)
             if optional and isinstance(exc, AnalysisStopped) and cancel.is_set():
                 limit.check()
                 raise TimeoutError("排版时间不足") from exc
-            if (attempt or optional or chunks or usage or not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+            if (attempt or optional or not reconnect or chunks or usage
+                    or not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
                     or "certificate" in str(exc).lower() or side or not hasattr(limit, "allowance")
                     or limit.allowance.snapshot()["model_calls"] + reserve >= limit.allowance.policy["max_model_calls"]):
                 raise
@@ -307,7 +359,7 @@ def traced_model(model, config, key, messages, stream, limit, emit, *, audit=Fal
                 thinking = config.get("thinking")
                 disabled = isinstance(thinking, dict) and thinking.get("type") == "disabled"
                 limit.record_call(start, first, audit, side, bool(error), usage,
-                                  effort="disabled" if disabled else config.get("reasoning_effort"))
+                                  stage=stage, effort="disabled" if disabled else config.get("reasoning_effort"))
             if emit:
                 if usage:
                     emit("trace_usage", usage)
@@ -366,9 +418,10 @@ def match_source_titles(sources, question, limit, emit):
     limit.before_dispatch()
     titles = [source["title"] for source in sources]
     try:
-        pairs = similar_titles(titles)
+        match = re.search(r"(?:相似度|阈值)\s*(?:为|≥|>=|至少|[:：])?\s*(\d+(?:\.\d+)?)\s*[%％]", question)
+        pairs = similar_titles(titles, threshold=float(match[1]) if match else 90, check=limit.check)
     except ValueError:
-        emit("trace", "本地工具 · 文献题名匹配 · 超出题名数量或长度限制")
+        emit("trace", "本地工具 · 文献题名匹配 · 相似度阈值无效")
         return []
     emit("trace", f"本地工具 · 文献题名匹配 · {len(titles)} 个资料标题，返回 {len(pairs)} 对候选")
     by_title = {}
@@ -457,6 +510,16 @@ def answer_question(run, sources, config, key, theme, limit, emit, *, model=comp
             except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError):
                 emit("trace", "外部检索暂不可用 · 继续回答")
         if not evidence:
+            from . import model_fallback
+            if before_web and model_fallback.available(run):
+                emit("trace", "本地检索未命中 · 交主对话汇总处理")
+                return "已完成", "本次指定阅读未命中原文。" if run.get("reads") else ""
+            if not before_web and model_fallback.available(run):
+                def chat(system, user, stream):
+                    turns = user if isinstance(user, list) else [dict(role="user", content=user)]
+                    messages = with_persona([dict(role="system", content=system), *turns], theme=theme)
+                    return traced_model(model, config, key, messages, stream, limit, emit, stage="chat")
+                return model_fallback.answer(run, run.get("workflow", {}), len(sources), emit, chat)
             if run.get("library_only"):
                 emit("trace", "无匹配知识库证据 · 不调用模型补全事实")
                 scope = f"本次检索范围为 {len(sources)} 份资料。" if sources else ""
@@ -539,7 +602,9 @@ def answer_question(run, sources, config, key, theme, limit, emit, *, model=comp
             except ModelContextLimitError as exc:
                 if not body or getattr(exc, "partial_output", False):
                     raise
-                budget = reduced_room(body, budget)
+                learned = input_capacity(config)
+                available = learned - fixed if learned is not None else 0
+                budget = available if 0 < available < byte_size(body) else reduced_room(body, budget)
                 emit("trace", "模型拒绝超长输入 · 按原文边界重新选材")
         limit.check()
         answer = normalize_page_citations(answer, evidence, allowed)

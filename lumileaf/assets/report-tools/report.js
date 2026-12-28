@@ -16,13 +16,13 @@ function revealSource(){
     source.scrollIntoView({block:'start'});
   }
   if(source instanceof HTMLDetailsElement){
-    source.open=true;
+    for(let item=source;item;item=item.parentElement.closest('details')) item.open=true;
     source.scrollIntoView({block:'start'});
   }
 }
 window.addEventListener('hashchange',revealSource);
 document.addEventListener('click',event=>{
-  const cite=event.target.closest('a.cite,.pr-visual a');
+  const cite=event.target.closest('a.cite,.pr-visual a,nav a[href="#sources"]');
   if(cite && cite.hash===location.hash) history.replaceState(null,'',location.pathname+location.search);
 });
 let collapsed=[];
@@ -50,7 +50,7 @@ async function draw(){
   const ink=color('ink'),accent=color('accent'),panel=color('panel'),tint=color('tint');
   lumileafMermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:'base',htmlLabels:false,
     maxTextSize:16000,maxEdges:150,flowchart:{htmlLabels:false,rankSpacing:28},
-    sequence:{mirrorActors:false,actorMargin:40,width:125},
+    sequence:{mirrorActors:false,wrap:true,actorMargin:40,width:125},
     themeVariables:{fontFamily:'system-ui, sans-serif',background:panel,primaryColor:tint,primaryBorderColor:accent,
       primaryTextColor:ink,actorBkg:panel,actorBorder:accent,actorTextColor:ink,actorLineColor:accent,
       signalColor:ink,signalTextColor:ink,lineColor:accent,labelBoxBkgColor:tint,labelBoxBorderColor:accent,
@@ -85,7 +85,8 @@ function setupTabs(){
       const button=document.createElement('button');
       const label=panel.querySelector('[data-label]')?.dataset.label||
         panel.querySelector('strong,p')?.textContent||panel.textContent.trim();
-      button.textContent=(i+1)+' · '+label.slice(0,16)+(label.length>16?'…':'');
+      button.textContent=(i+1)+' · '+label;
+      button.title=label;
       button.onclick=()=>select(i);
       buttons.append(button);
     });

@@ -63,6 +63,8 @@ class AccessStore:
                 CREATE TABLE IF NOT EXISTS clients (
                     id TEXT PRIMARY KEY, name TEXT, digest TEXT UNIQUE, rules TEXT,
                     revision INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS skill_agents (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, directory TEXT NOT NULL UNIQUE);
                 CREATE TABLE IF NOT EXISTS audit (
                     id INTEGER PRIMARY KEY, time TEXT DEFAULT CURRENT_TIMESTAMP,
                     client TEXT, channel TEXT, action TEXT, result TEXT, tokens INTEGER);

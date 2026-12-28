@@ -75,7 +75,7 @@ def local_context(state, evidence, visible, excerpts=()):
             view.pop("omitted_pages", None)
         entries.append(dict(task=i, role=task.get("role", "资料研究"), question=task["question"], goals=task["goals"],
                             refs=view["visible"], skipped=len(view["skipped"]),
-                            notes=task.get("reading_notes", [])[:3]))
+                            notes=task.get("reading_notes", [])))
     return entries
 
 
@@ -154,7 +154,7 @@ def evidence_number(value):
 
 def review_claims(entries, visible, evidence, count):
     claims = []
-    for item in entries[:40] if isinstance(entries, list) else []:
+    for item in entries if isinstance(entries, list) else []:
         if not isinstance(item, dict):
             continue
         task, claim = item.get("task"), item.get("claim")
@@ -176,6 +176,11 @@ def review_claims(entries, visible, evidence, count):
 
 def quality_text(state):
     if (state.get("publication") or {}).get("verdict") == "REVISED":
+        receipt = (state.get("revision_history") or [{}])[-1]
+        if receipt.get("unchanged") and not receipt.get("blocks"):
+            return "已审核一次 · 仅余轻微问题，保留原文"
+        if receipt.get("rescue"):
+            return "已审核一次 · 已修订并定向补救 · 修改稿未复审"
         return "已审核一次 · 已修改一次 · 修改稿未复审"
     if not state.get("quality"):
         return ""

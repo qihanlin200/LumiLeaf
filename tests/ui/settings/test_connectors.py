@@ -1,9 +1,15 @@
+import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QLineEdit, QListWidget, QPushButton
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QLineEdit, QListWidget, QPushButton
 
 from lumileaf.research_agent import capabilities as cap
+from lumileaf.services import agent_connectors, codex_bridge
+from lumileaf.services.external_access import AccessStore
+from lumileaf.ui.agent_connectors import AgentDialog
 from tests.test_codex_skills import write_skill
 from tests.ui.base import WindowTestCase
 
@@ -16,6 +22,10 @@ class ConnectorTests(WindowTestCase):
         default = patch("lumileaf.research_agent.codex_skills.default_folder", return_value=self.source)
         default.start()
         self.addCleanup(default.stop)
+        env = patch.dict(os.environ, CODEX_HOME=str(self.source.parent),
+                         CLAUDE_CONFIG_DIR=str(Path(self.temp.name) / "Claude Home"))
+        env.start()
+        self.addCleanup(env.stop)
         self.window.show()
         self.panel = self.window.settings()
         self.panel.findChild(QListWidget, "SettingsNavigation").setCurrentRow(3)
@@ -90,17 +100,89 @@ class ConnectorTests(WindowTestCase):
         self.click("连接")
         self.assertEqual(cap.load_profiles(self.library.root)["codex_skills"], str(custom))
 
-    def test_reverse_bridge_has_independent_lifecycle(self):
-        import os
-        from lumileaf.services import codex_bridge
+    def agent_click(self, action):
+        next(button for button in self.panel.findChildren(QPushButton)
+             if button.accessibleName() == action and button.isVisible()).click()
+        self.app.processEvents()
 
-        with patch.dict(os.environ, CODEX_HOME=str(self.source.parent)):
-            self.panel.refresh_connectors()
-            self.click("安装到 Codex")
-            self.assertEqual(codex_bridge.status(), "installed")
-            self.click("连接")
-            self.assertEqual(len(cap.connected_skills(cap.load_profiles(self.library.root))), 1)
-            self.click("移除技能")
-            self.assertEqual(codex_bridge.status(), "absent")
-            self.assertTrue((self.folder / "SKILL.md").exists())
-            self.assertEqual(cap.load_profiles(self.library.root)["codex_skills"], str(self.source))
+    def test_reverse_bridge_has_independent_lifecycle(self):
+        self.agent_click("Codex 安装技能")
+        self.assertEqual(codex_bridge.status(), "installed")
+        self.click("连接")
+        self.assertEqual(len(cap.connected_skills(cap.load_profiles(self.library.root))), 1)
+        self.agent_click("Codex 移除技能")
+        self.assertEqual(codex_bridge.status(), "absent")
+        self.assertTrue((self.folder / "SKILL.md").exists())
+        self.assertEqual(cap.load_profiles(self.library.root)["codex_skills"], str(self.source))
+
+    def test_custom_and_claude_are_independent(self):
+        directory = Path(self.temp.name) / "My Agent" / "skills"
+
+        def enter_agent():
+            dialog = QApplication.activeModalWidget()
+            dialog.name.setText("My Agent")
+            dialog.path.setText(str(directory))
+            dialog.submit.click()
+            if dialog.isVisible():
+                dialog.reject()
+
+        QTimer.singleShot(0, enter_agent)
+        self.agent_click("添加 Agent")
+        self.agent_click("My Agent 安装技能")
+        self.agent_click("Claude Code 安装技能")
+        claude = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "skills"
+        self.assertEqual(codex_bridge.status(claude), "installed")
+        self.assertEqual(codex_bridge.status(directory), "installed")
+        self.assertEqual(codex_bridge.status(), "absent")
+        self.assertNotIn("Codex", codex_bridge.skill_path(claude).read_text())
+        store = AccessStore(self.library.root)
+        agent = agent_connectors.agents(store)[-1]
+        with self.assertRaises(ValueError):
+            agent_connectors.forget_agent(store, agent)
+        self.panel.refresh_connectors()
+        self.app.processEvents()
+        self.agent_click("My Agent 移除技能")
+        agent_connectors.forget_agent(store, agent)
+        self.assertEqual(len(agent_connectors.agents(store)), 2)
+        self.assertFalse(codex_bridge.skill_path(directory).exists())
+        self.assertEqual(codex_bridge.status(claude), "installed")
+        self.assertFalse(store.clients())
+
+    def test_custom_conflict_and_duplicate_paths(self):
+        store = AccessStore(self.library.root)
+        directory = self.source.parent / "another"
+        for name, path in [(" ", directory), ("CODEX", directory), ("Other", self.source),
+                           ("Agent", "relative/path")]:
+            with self.assertRaises(ValueError):
+                agent_connectors.save_agent(store, name, str(path))
+        agent_connectors.save_agent(store, "Test", str(directory))
+        agent = agent_connectors.agents(store)[-1]
+        agent_connectors.save_agent(store, "Renamed", str(directory), agent)
+        renamed = agent_connectors.agents(store)[-1]
+        self.assertEqual(renamed.id, agent.id)
+        self.assertEqual(renamed.name, "Renamed")
+        path = codex_bridge.install(directory)
+        path.write_text("personal notes")
+        for operation in (codex_bridge.install, codex_bridge.uninstall):
+            with self.assertRaises(ValueError):
+                operation(directory)
+        agent_connectors.forget_agent(store, renamed)
+        self.assertEqual(path.read_text(), "personal notes")
+
+    def test_mcp_pairing_copies_config_without_granting_permissions(self):
+        store = AccessStore(self.library.root)
+        dialog = AgentDialog(store, self.window)
+        dialog.name.setText("Other client")
+        dialog.mode.setCurrentIndex(1)
+        self.assertTrue(dialog.path.isHidden())
+        with patch("lumileaf.ui.external_access.QApplication.clipboard") as clipboard:
+            dialog.submit.click()
+            config = json.loads(clipboard.return_value.setText.call_args.args[0])["mcpServers"]["lumileaf"]
+        client, = store.clients()
+        self.assertEqual(client["name"], "Other client")
+        self.assertEqual(client["rules"], {})
+        self.assertEqual(config["args"][-1], "mcp")
+        self.assertEqual(config["env"], {"LUMILEAF_TOKEN_FILE": str(store.key_path(client["id"]))})
+        self.assertEqual(len(agent_connectors.agents(store)), 2)
+        store.revoke(client["id"])
+        self.assertFalse(store.key_path(client["id"]).exists())

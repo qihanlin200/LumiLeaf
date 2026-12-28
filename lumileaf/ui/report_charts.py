@@ -33,6 +33,28 @@ def chart_svg(chart, *, desktop=False):
     # The upstream SVG measures labels in monospace cells. Reserve two for CJK.
     kind = chart.get("kind", "bars")
     rows = chart["rows"]
+    if kind == "bars" and rows and any(
+            float(value) < 0 or sum(1 + (ord(c) > 255) for c in name) > 22
+            or len(value + chart["unit"]) > 12 for name, value in rows):
+        from textwrap import wrap
+        low = min(0, min(float(v) for _, v in rows))
+        high = max(0, max(float(v) for _, v in rows))
+        scale = max(abs(low), abs(high)) or 1
+        def pos(n):
+            return 200 + 248 * (n / scale - low / scale) / ((high / scale - low / scale) or 1)
+        zero, top, parts = pos(0), 0, []
+        for name, value in rows:
+            lines = wrap(name, width=13) or [name]
+            height = max(36, 18 * len(lines) + 8)
+            y, end = top + height / 2, pos(float(value))
+            parts.extend(f'<text x="4" y="{top+18*(i+1)}">{escape(line)}</text>' for i, line in enumerate(lines))
+            parts.append(f'<path stroke="#678" d="M{zero} {top}v{height}"/>'
+                         f'<rect x="{min(zero, end)}" y="{y-7}" width="{abs(end-zero)}" height="14" fill="#20796e"/>'
+                         f'<text x="460" y="{y+4}">{escape(value + chart["unit"])}</text>')
+            top += height
+        width = max(600, 470 + max(len(v + chart["unit"]) for _, v in rows) * 10)
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {top}" '
+                f'font-size="12" fill="{theme_color("#e4ebf5") if desktop else "#173e41"}">{"".join(parts)}</svg>')
     if kind in ("bars", "stack"):
         rows = [[name + "\u200b" * sum(ord(c) > 255 for c in name), value] for name, value in rows]
     else:
@@ -56,10 +78,15 @@ def chart_svg(chart, *, desktop=False):
 def chart_html(chart):
     if chart.get("kind") in EXCERPT_FIGURES + ("dots", "trend"):
         return report_figure(chart)
+    kind = chart.get("kind", "bars")
     svg = chart_svg(chart)
+    if not svg and kind in ("flow", "replay") and chart["rows"]:
+        # The SVG template fits two short lines. A list can wrap the complete labels.
+        entries = "".join(f'<li data-s="{i}">{escape(row[0])}</li>'
+                          for i, row in enumerate(chart["rows"], 1))
+        svg = f'<ol class="pr-long-flow">{entries}</ol>'
     if not svg:
         return ""
-    kind = chart.get("kind", "bars")
     caption = figure_note(chart) + escape(chart["title"])
     if kind == "waffle":
         name, value = chart["rows"][0]

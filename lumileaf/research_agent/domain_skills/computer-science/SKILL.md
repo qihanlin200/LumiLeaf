@@ -5,9 +5,6 @@ metadata:
   lumileaf-editor: stages
   lumileaf-id: computer_science
   lumileaf-when: 课题主要研究计算机方法、AI、软件、系统或计算实验；普通工具使用问题不必加载
-  lumileaf-min_tasks: '2'
-  lumileaf-max_tasks: '5'
-  lumileaf-max_supplements: '1'
   lumileaf-default_external_source: academic
 ---
 

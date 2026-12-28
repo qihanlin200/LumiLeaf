@@ -44,11 +44,11 @@ class BrightDataTests(unittest.TestCase):
             rows = self.lookup("检索 research agents", ["web", bd.SERVICE], search)
         search.assert_called_once()
         self.assertEqual([c.args for c in invoke.call_args_list],
-                         [("web_fetch", dict(url=self.url + str(i), format="markdown")) for i in range(3)])
-        self.assertEqual([item["level"] for item in rows], ["原文"] * 3 + ["搜索摘要"] * 2)
+                         [("web_fetch", dict(url=self.url + str(i), format="markdown")) for i in range(5)])
+        self.assertEqual([item["level"] for item in rows], ["原文"] * 5)
         self.assertEqual(rows[0]["original_url"], self.url + "0")
         self.assertEqual(rows[0]["text"], "full text")
-        self.assertEqual(self.limit.allowance.snapshot()["searches"], 4)
+        self.assertEqual(self.limit.allowance.snapshot()["searches"], 6)
 
     def test_direct_link_without_serp_permission_and_shared_snapshot(self):
         search = Mock(side_effect=AssertionError)

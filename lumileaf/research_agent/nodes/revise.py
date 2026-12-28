@@ -5,7 +5,7 @@ from .dispatch import dispatch
 from ..context_capacity import request_with_evidence
 from ..delivery import purpose_prompt
 from ..citation_format import CITATION_RULE, UNVERIFIED, normalize_page_citations
-from ..dependencies import dependencies
+from ..dependencies import dependencies, task_label
 from ..path_events import enter_path, supplement_summary
 from ..evidence_context import citations, evidence_view, findings, visible_citations
 
@@ -52,11 +52,14 @@ def revise_node(_, *, state, evidence, emit, call, publish, run, limit=None, mod
     revisions = review.setdefault("revisions", [])
     changed = {r["task"]-1 for r in revisions if r.get("changed", r["accepted"])}
     target = review["target"] - 1
-    width = run.get("policy", {}).get("parallelism", 3)
+    width = getattr(limit, "worker_count", lambda n: n)(run.get("policy", {}).get("parallelism", 3))
 
     def key(i):
         return f"revise-{len(state['reviews'])}-{i+1}"
 
+    from ..restart import remember
+    if pending:
+        remember(run, state, evidence, key(pending[0]), emit)
     state["active_revisions"] = []
 
     def prepare(i):
@@ -67,14 +70,14 @@ def revise_node(_, *, state, evidence, emit, call, publish, run, limit=None, mod
             pending.remove(i)
             review.setdefault("skipped_revisions", []).append(i+1)
             emit("trace_scope", f"extra-{len(state['reviews'])}")
-            emit("trace", f"沿用 {chr(65+i)} · 上游发现未改变")
+            emit("trace", f"沿用 {task_label(i + 1)} · 上游发现未改变")
             return None
         state["active_revisions"].append(i)
         sources = [key(p) for p in graph[i] if p in changed]
         enter_path(state, key(i), sources or [f"extra-{len(state['reviews'])}"])
         emit("trace_scope", key(i))
         publish("执行")
-        emit("trace", f"重新分析 · {chr(65+i)} · {tasks[i]['title']}")
+        emit("trace", f"重新分析 · {task_label(i + 1)} · {tasks[i]['title']}")
         inputs = [tasks[j] for j in graph[i]] + [tasks[i]]
         # Parents cannot change again in this pass. Unrelated siblings are not inputs.
         def work(send):

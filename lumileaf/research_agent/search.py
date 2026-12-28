@@ -2,9 +2,10 @@
 import json
 import re
 from time import monotonic
-from urllib.parse import quote_plus, urlsplit
+from urllib.parse import quote_plus, urljoin, urlsplit
 
 from lumileaf.services.identity import KEYRING_SERVICE
+from lumileaf.services.profiles import SEARCH_ENGINES
 from lumileaf.services.lazy import httpx, keyring
 from .policy import Exhausted
 from lumileaf.logger import get_logger, preview, response_size
@@ -14,7 +15,6 @@ log = get_logger(__name__)
 
 SEARCH_ACCOUNTS = {"Bright Data": "search-brightdata"}
 BRIGHTDATA_ZONE_ACCOUNT = "search-brightdata-serp-zone"
-SEARCH_ENGINES = {"bing": "Bing", "google": "Google"}
 
 
 def _source_label(url):
@@ -46,7 +46,7 @@ def brightdata_zone():
         return ""
 
 
-def search_web(query, *, start=0, engine="bing"):
+def search_web(query, *, start=0, engine="bing", timeout=90):
     if engine not in SEARCH_ENGINES:
         raise ValueError("不支持的 Bright Data 搜索引擎")
     key = search_key("Bright Data")
@@ -64,7 +64,7 @@ def search_web(query, *, start=0, engine="bing"):
         "https://api.brightdata.com/request",
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
         json={"zone": zone, "url": url, "format": "json"},
-        timeout=90,
+        timeout=timeout,
     )
     log.info("网页搜索 HTTP 响应：{}，{} 字节，用时 {:.2f} 秒", response.status_code,
              response_size(response), monotonic() - started)
@@ -83,7 +83,7 @@ def search_web(query, *, start=0, engine="bing"):
     except (json.JSONDecodeError, KeyError, TypeError) as exc:
         raise ValueError("Bright Data 未返回有效的搜索结果") from exc
     results = []
-    for item in organic[:10]:
+    for item in organic:
         if not isinstance(item, dict):
             continue
         target = item.get("link") or item.get("url")
@@ -134,6 +134,8 @@ def read_public_source(entry, query, limit):
             self.hidden = 0
 
         def handle_starttag(self, tag, attrs):
+            if not self.hidden and tag in ("li", "td", "th", "tr", "h1", "h2", "h3", "p", "br"):
+                self.parts.append("\n")
             if tag in ("script", "style", "head", "nav", "footer"):
                 self.hidden += 1
 
@@ -142,7 +144,7 @@ def read_public_source(entry, query, limit):
                 self.hidden = max(0, self.hidden - 1)
 
         def handle_data(self, data):
-            if not self.hidden and len(data.strip()) >= 45:
+            if not self.hidden and data.strip():
                 self.parts.append(" ".join(data.split()))
 
     urls = entry.get("pdf_urls", []) if entry["kind"] == "academic" else [entry["url"]]
@@ -154,25 +156,39 @@ def read_public_source(entry, query, limit):
     started = monotonic()
     try:
         limit.before_dispatch()
-        parsed = public_address(url)
-        limit.before_dispatch()
-        log.info("公开资料请求 GET {}{}，来源 {}", parsed.netloc, parsed.path, entry["kind"])
-        with httpx.stream("GET", url, timeout=4, follow_redirects=False, trust_env=False) as response:
-            log.info("公开资料 HTTP 响应：{}，类型 {}", response.status_code,
-                     response.headers.get("content-type", ""))
-            response.raise_for_status()
-            data = bytearray()
-            for chunk in response.iter_bytes():
-                limit.check()
-                data.extend(chunk)
-                if len(data) > 6_000_000:
-                    log.warning("公开资料未读取：响应超过 6000000 字节，地址 {}", _source_label(url))
-                    return entry
-            encoding = response.encoding or "utf-8"
+        policy = getattr(getattr(limit, "allowance", None), "policy", {})
+        ceiling = policy.get("max_download_bytes", 6_000_000) if isinstance(policy, dict) else 6_000_000
+        visited = set()
+        while True:
+            parsed = public_address(url)
+            if url in visited or len(visited) >= 20:
+                raise ValueError("公开资料重定向过多或循环")
+            visited.add(url)
+            limit.before_dispatch()
+            channel = "pdf" if entry["kind"] == "academic" else "web_read"
+            timeout = limit.timeout(channel, 4) if hasattr(type(limit), "timeout") else 4
+            with httpx.stream("GET", url, timeout=timeout, follow_redirects=False, trust_env=False) as response:
+                if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
+                    url = urljoin(url, response.headers["location"])
+                    continue
+                response.raise_for_status()
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    limit.check()
+                    if len(data) + len(chunk) > ceiling:
+                        log.warning("公开资料未读取：超过下载预算 {} 字节，地址 {}", ceiling, _source_label(url))
+                        return dict(entry, read_error=f"超过下载预算 {ceiling} 字节")
+                    data.extend(chunk)
+                encoding = response.encoding or "utf-8"
+            if hasattr(type(limit), "observed"):
+                limit.observed(channel, monotonic() - started)
+            break
         if data.startswith(b"%PDF"):
             with PDF_LOCK, fitz.open(stream=bytes(data), filetype="pdf") as document:
-                passages = [(page + 1, " ".join(document[page].get_text().split()))
-                            for page in range(min(24, len(document)))]
+                passages = []
+                for page in range(len(document)):
+                    limit.check()
+                    passages.append((page + 1, " ".join(document[page].get_text().split())))
         elif entry["kind"] == "web":
             html = data.decode(encoding, errors="replace")
             parts = []
@@ -186,7 +202,7 @@ def read_public_source(entry, query, limit):
             if not parts:
                 parser = PageText()
                 parser.feed(html)
-                parts = parser.parts
+                parts = [row.strip() for row in " ".join(parser.parts).splitlines() if row.strip()]
             passages = [(None, part) for part in parts]
         else:
             log.warning("公开资料未读取：学术来源不是 PDF，地址 {}，类型 {}", _source_label(url),
@@ -215,15 +231,17 @@ def read_public_source(entry, query, limit):
                     _source_label(url), len(passages), monotonic() - started)
         return entry
     ranked.sort(key=lambda item: item[0], reverse=True)
-    excerpts = [f"第 {page} 页：{excerpt}" if page else excerpt for _, page, excerpt in ranked[:2]]
+    excerpts = [f"第 {page} 页：{excerpt}" if page else excerpt for _, page, excerpt in ranked]
     result = dict(entry, level="原文", text="\n\n".join(excerpts), original_url=url)
     log.info("公开资料返回：{} 字节，{} 段原文，用时 {:.2f} 秒", len(data), len(excerpts),
              monotonic() - started)
     return result
 
 
-def retrieve_web_evidence(query, limit, emit, *, search=search_web, read=read_public_source):
-    """Read five SERP hits, extending to ten only when fewer than three yield original text."""
+def retrieve_web_evidence(query, limit, emit, *, search=search_web, read=read_public_source, maximum=10, questions=()):
+    """Spend more of the configured read budget only if initial results lack originals."""
+    if maximum <= 0:
+        return []
     limit.check()
     candidates = search(query)
     seen = set()
@@ -233,28 +251,37 @@ def retrieve_web_evidence(query, limit, emit, *, search=search_web, read=read_pu
             seen.add(item["id"])
             unique.append(item)
     results = []
-    for item in unique[:5]:
+    initial = (maximum + 1) // 2
+    for item in unique[:initial]:
         limit.check()
         results.append(read(item, query, limit))
     valid = sum(item.get("level") == "原文" and bool(item.get("text")) for item in results)
-    if valid >= 3:
+    from lumileaf.services.retrieval import query_terms, terms
+    hits = set(terms(" ".join(row.get("text", "") for row in results if row.get("level") == "原文")))
+    unmet = [q for q in questions if query_terms(q) and not query_terms(q).intersection(hits)]
+    if (valid >= (initial + 1) // 2 and not unmet) or len(results) == maximum:
         emit("trace", f"网页检索 · 前 {len(results)} 页读取到 {valid} 条原文")
         return results
-    emit("trace", f"网页检索 · 前 {len(results)} 页仅 {valid} 条有效原文，扩展至前 10 页")
-    if len(unique) < 10:
+    emit("trace", f"网页检索 · 前 {len(results)} 页仅 {valid} 条有效原文，扩展至前 {maximum} 页")
+    start = 10
+    while len(unique) < maximum and start <= maximum:
         limit.check()
+        before = len(unique)
         try:
-            for item in search(query, start=10):
+            for item in search(query, start=start):
                 if item["id"] not in seen:
                     seen.add(item["id"])
                     unique.append(item)
-                if len(unique) >= 10:
+                if len(unique) >= maximum:
                     break
         except Exhausted as exc:
             emit("trace", str(exc))
         except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
             emit("trace", "网页检索 · 补充结果暂不可用，继续使用已取得的网页")
-    for item in unique[5:10]:
+        if len(unique) == before:
+            break
+        start += 10
+    for item in unique[initial:maximum]:
         limit.check()
         results.append(read(item, query, limit))
     emit("trace", f"网页检索 · 共读取 {len(results)} 页，获得 "

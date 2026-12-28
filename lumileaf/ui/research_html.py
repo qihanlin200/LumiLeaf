@@ -13,7 +13,7 @@ from lumileaf.research_agent.storage import content_id
 from lumileaf.research_agent.report_composition import native_sections, quarto_sections
 from lumileaf.research_agent.citation_format import CITATION, pdf_page
 from lumileaf.research_agent.outcome import outcome_sections
-from lumileaf.research_agent.report_format import clean_heading, source_labels
+from lumileaf.research_agent.report_format import clean_heading, report_title, source_labels
 from lumileaf.research_agent.report_tools import comparisons, executable, selected_chart, sources_chart
 from lumileaf.research_agent.policy import report_tools, skill_enabled
 from .theme import theme_color
@@ -119,7 +119,7 @@ def _block(text, labels, draw):
         start = closing.end() if closing else len(text)
         if (draw and closing and len(body) <= 16000 and body.strip()
                 and MERMAID_BLOCK.fullmatch(text[opening.start():start].removesuffix("\n"))
-                and "%%{" not in body and len(MERMAID_NODE.findall(body)) <= 50):
+                and "%%{" not in body and len(MERMAID_NODE.findall(body)) <= 150):
             parser.parts.append(f'<div class="figure">{escape(body.strip())}</div>')
         else:
             parser.parts.append(f"<pre><code>{escape(body)}</code></pre>")
@@ -214,7 +214,7 @@ def visual_report(run, tools=None, *, theme=None, size=16):
         if legacy_tables and ve:
             before += "".join(render_chart(chart) for chart in comparisons(text))
         content = _block(text, labels, plan["mermaid"])
-        if ve and i in targets:
+        if i in targets:
             content = f'<div id="pr-b{i}" data-ref="pr-b{i}" class="pr-original">{content}</div>'
         left, right = illustrations("left"), illustrations("right")
         if left or right:
@@ -265,7 +265,8 @@ def visual_report(run, tools=None, *, theme=None, size=16):
         links += f'<a href="#sources">引用依据 · {len(references)} 段</a>'
         chart = sources_chart(answer, evidence, used, minimum=1) if ve and plan["sources"] != "none" else None
         figure = render_chart(dict(chart, kind=plan["sources"])) if chart else ""
-        content += '<section id="sources"><h2>引用依据</h2>' + figure + "".join(references) + '</section>'
+        content += (f'<details id="sources"><summary><h2>引用依据 <small>· {len(references)} 段</small></h2></summary>'
+                    + figure + "".join(references) + '</details>')
     if not rendered and plan["register"] == "none":
         ve = False
         kit_css = kit_js = defs = ""
@@ -273,7 +274,7 @@ def visual_report(run, tools=None, *, theme=None, size=16):
         tools.append("Visual Explainer")
     if failures:
         tools.append(f"{failures} 幅图缺少可验证数据或组件不可用，已保留原文")
-    question = escape(run["question"])
+    question = escape(report_title(run))
     nonce = token_hex(16)
     scripts = [kit_js] if kit_js else []
     if diagrams:

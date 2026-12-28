@@ -2,6 +2,8 @@
 
 本套件给两个系统相同的 18 篇 PDF、901 页分隔文本、题面与引用约定。沿用 [Context18 原始清单](../context18/cases/corpus.json)，单独维护 50 道新问题和 200 个核对点。正文依据仅来自该批资料。每题的 [参考解](references.tsv) 用来校验评分器，允许其他正确方案。
 
+如需测 LumiLeaf 自身的完整研究流程，请看 [LumiLeaf 原生评测](../../../docs/research_agent/持续评测.md#6-lumileaf-原生研究与-context50)。可直接复用本页 prepare 生成的批次。
+
 ## 评什么
 
 | 组 | 目标 | 重点错误 |

@@ -30,11 +30,12 @@ class ThemesMixin:
         self.update_theme_art()
         self.top_bar.setProperty("lumileafBaseHeight", get_theme(theme).header_height)
         resize_fixed_text_controls(self)
-        self.view.refresh_theme()
-        self.update_chat_avatar()
+        if self.reading_panes:
+            self.view.refresh_theme()
+            self.update_chat_avatar()
+            self.notes.refresh_visible_preview()
         for browser in self.findChildren(MarkdownBrowser):
             browser.refresh_theme()
-        self.notes.refresh_visible_preview()
         if self.research_workspace is not None and self.research_workspace.report_panel.isVisible():
             self.research_workspace.render_chat()
         return True
@@ -57,7 +58,8 @@ class ThemesMixin:
             resize_fixed_text_controls(root)
         for browser in self.findChildren(MarkdownBrowser):
             browser.refresh_theme()
-        self.notes.refresh_visible_preview()
+        if self.reading_panes:
+            self.notes.refresh_visible_preview()
         if self.research_workspace is not None:
             self.research_workspace.refresh_sources()
             if self.research_workspace.report_panel.isVisible():
@@ -85,17 +87,29 @@ class ThemesMixin:
         return assistant_name(self.profile_config["theme"])
 
     def update_theme_art(self):
-        for columns, control in self.pdf_layout_buttons.items():
-            control.setIcon(menu_symbol_icon(f"pages-{columns}", size=20))
-        self.sync_pdf_window_controls()
         pack = get_theme(self.profile_config["theme"])
-        self.list.refresh_paper_icons(pack.identifier)
+        self.paper_search_icon.setIcon(menu_symbol_icon("search"))
+        self.list.viewport().update()
         if self.research_workspace is not None:
             self.research_workspace.refresh_space_icons()
             self.research_workspace.refresh_sources()
         self.work_rail.update()
         self.reading_home.set_theme(pack.identifier)
         self.update_reading_home()
+        self.top_bar.setFixedHeight(pack.header_height)
+        self.top_bar.set_animation(pack.header_animation, pack.banner_animation)
+        self.top_bar.layout().setAlignment(Qt.AlignmentFlag.AlignTop if pack.banner else Qt.AlignmentFlag(0))
+        self.top_bar.update()
+        default_mark = Path(__file__).resolve().parent.parent.parent.parent / "assets" / "brand-diamond.svg"
+        self.brand_icon.setPixmap(QIcon(str(pack.brand_icon or default_mark)).pixmap(QSize(24, 24)))
+        if self.reading_panes:
+            self.update_reader_art()
+
+    def update_reader_art(self):
+        pack = get_theme(self.profile_config["theme"])
+        for columns, control in self.pdf_layout_buttons.items():
+            control.setIcon(menu_symbol_icon(f"pages-{columns}", size=20))
+        self.sync_pdf_window_controls()
         avatar = pack.avatar if pack.identifier != "dark" else None
         self.sage_card.setVisible(bool(avatar or pack.tagline))
         self.sage_title.setText(pack.assistant_name)
@@ -103,13 +117,7 @@ class ThemesMixin:
         self.sage_badge.setVisible(bool(pack.tagline))
         self.sage_avatar.setVisible(bool(avatar))
         self.sage_avatar.setPixmap(QIcon(str(avatar)).pixmap(QSize(76, 76)) if avatar else QPixmap())
-        self.top_bar.setFixedHeight(pack.header_height)
-        self.top_bar.set_animation(pack.header_animation, pack.banner_animation)
-        self.top_bar.layout().setAlignment(Qt.AlignmentFlag.AlignTop if pack.banner else Qt.AlignmentFlag(0))
-        self.top_bar.update()
         inset = pack.panel_inset
         for pane in self.reading_panes:
             pane.layout().setContentsMargins(inset, inset, inset, inset)
-        default_mark = Path(__file__).resolve().parent.parent.parent.parent / "assets" / "brand-diamond.svg"
-        self.brand_icon.setPixmap(QIcon(str(pack.brand_icon or default_mark)).pixmap(QSize(24, 24)))
         self.question.setPlaceholderText("输入论文分析、原文追问，或继续中断的任务…")
