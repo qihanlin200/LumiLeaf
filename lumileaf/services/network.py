@@ -140,6 +140,18 @@ async def cancellable_stream(url, headers, payload, consume, cancel, request_id=
         await asyncio.gather(request, stopping, return_exceptions=True)
 
 
+def supports_reasoning(config):
+    return is_deepseek_flash(config) or (
+        urlparse(config.get("endpoint", "")).hostname == "api.deepseek.com"
+        and config.get("model", "").lower() in ("deepseek-pro", "deepseek-v4-pro"))
+
+
+def reasoning_effort(config):
+    # DeepSeek accepts medium as an alias for high, including in Chat Completions.
+    if supports_reasoning(config):
+        return {"low": "low", "medium": "high", "high": "high", "max": "max"}.get(config.get("reasoning_effort"))
+
+
 def complete(config, key, messages, on_chunk=None, *, cancel=None, on_usage=None):
     endpoint = config["endpoint"].strip().rstrip("/")
     parsed = urlparse(endpoint)
@@ -149,13 +161,13 @@ def complete(config, key, messages, on_chunk=None, *, cancel=None, on_usage=None
         raise ValueError("请先设置模型名称。")
     headers = {"Authorization": "Bearer " + key} if key else {}
     payload = {"model": config["model"], "messages": messages}
-    if is_deepseek_flash(config):
+    if supports_reasoning(config):
         thinking = config.get("thinking")
         if isinstance(thinking, dict) and thinking.get("type") in ("enabled", "disabled"):
             payload["thinking"] = {"type": thinking["type"]}
-        if (payload.get("thinking", {}).get("type") != "disabled"
-                and config.get("reasoning_effort") in ("low", "high", "max")):
-            payload["reasoning_effort"] = config["reasoning_effort"]
+        effort = reasoning_effort(config)
+        if payload.get("thinking", {}).get("type") != "disabled" and effort:
+            payload["reasoning_effort"] = effort
     url = endpoint + "/chat/completions"
     request_id = uuid4().hex[:8]
     started = monotonic()

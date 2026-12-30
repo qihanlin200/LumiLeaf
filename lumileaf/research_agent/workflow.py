@@ -32,7 +32,7 @@ from .skills import SKILLS, WORKFLOW_SKILLS
 from .domain_registry import load_domain_skill
 from .capabilities import method_profile
 from .search import SEARCH_ENGINES, read_public_source, retrieve_web_evidence, search_web
-from .catalog import named_document
+from .catalog import is_catalog_question, named_document
 from .materials import supplement_refs
 from .operations import local_passages, search_academic, traced_model, model_error
 
@@ -660,7 +660,31 @@ def execute(run, sources, config, key, theme, limit, emit, *, model=complete, ac
     graph.add_node("deliver", partial(deliver_node, run=run, state=state, evidence=evidence,
                                       limit=limit, emit=emit, publish=publish, config=config,
                                       design=partial(call, stage="layout")))
-    graph.add_edge(START, "skill" if run.get("restart") else "intent")
+    entry = "skill" if run.get("restart") else "intent"
+    catalog = (not run.get("force_research") and not run.get("requested_skills")
+               and not run.get("requested_modes") and is_catalog_question(run["question"]))
+    restart_step = run.get("restart", {}).get("node")
+    if run.get("research_engine") == "codex" and not catalog and restart_step in (None, "plan"):
+        from lumileaf.services.codex_runtime import EngineError
+        from . import codex_engine
+
+        def codex_turn(_):
+            try:
+                return codex_engine.research(run=run, state=state, sources=sources, evidence=evidence,
+                                             config=config, key=key, limit=limit, emit=emit,
+                                             load_skill=load_skill, publish=publish, discover=discover)
+            except EngineError as exc:
+                emit("trace", str(exc))
+                for task in state.get("tasks", []):
+                    if task.get("status") == "执行中":
+                        task["status"] = "失败"
+                publish("失败")
+                return {"route": "end", "result": ("失败", str(exc))}
+
+        entry = "codex"
+        graph.add_node(entry, codex_turn)
+        graph.add_conditional_edges(entry, route, {"review": "review", "end": END})
+    graph.add_edge(START, entry)
     graph.add_conditional_edges("restart", route, {k: k for k in (
         "plan", "next_task", "evaluate", "supplement", "revise", "summarize", "review", "deliver")})
     graph.add_conditional_edges("intent", route, {"fallback": "fallback", "plan": "skill", "skill": "skill", "answer": "answer", "end": END})

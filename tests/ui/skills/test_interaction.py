@@ -141,7 +141,11 @@ class SkillLibraryInteractionTests(unittest.TestCase):
 
         self.assertEqual(keys()[-len(expected):], expected)
         self.assertEqual(len(keys()), len(set(keys())))
-        self.assertEqual(len(keys()), 20)
+        self.assertEqual(len(keys()), 22)
+        self.assertEqual(keys()[:2], ["research_mode", "deep_search"])
+        for row in range(2):
+            switch = p.catalog.itemWidget(p.catalog.item(row)).toggle
+            self.assertTrue(switch.isEnabled() and switch.isChecked())
         for row, key in enumerate(expected, start=p.catalog.count() - len(expected)):
             p.catalog.setCurrentRow(row)
             self.app.processEvents()

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from lumileaf.services.analysis import AnalysisStopped
 from .catalog import is_catalog_question
+from .capabilities import TURN_MODES
 from .conversation import recent_messages
 from .context_capacity import optional_room
 from .mindmap import mindmap_request
@@ -38,6 +39,21 @@ def snapshot(sources, config, paper_search, web_search, engine, *, metadata_only
                 search_engine=engine, model_config=content_id({k: v for k, v in config.items() if not callable(v)}))
 
 
+def resume_policy(old):
+    """Translate the two original per-turn switches before intersecting with today's permissions."""
+    if not old:
+        return {}
+    policy = old.get("policy", {})
+    if "skills" not in policy or old.get("requested_modes"):
+        return policy
+    skills = set(policy["skills"])
+    if old.get("force_research"):
+        skills.add("research_mode")
+    if old.get("paper_search") or old.get("web_search") or old.get("academic"):
+        skills.add("deep_search")
+    return dict(policy, skills=sorted(skills))
+
+
 def prepare_run(space, sources, question, config, *, old=None, history=None,
                 paper_search=False, web_search=False, engine="bing", policy=None, turn_policy=None,
                 preferences="", force_research=False, defer_versions=False, capability_version=None,
@@ -46,21 +62,40 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     if old and (old.get("project_id", space["id"]) != space["id"]
                 or old.get("session_id", "default") != session_id):
         raise ValueError("不能跨会话续跑研究")
+    # Keep the original policy hash for callers that do not use the capability library.
+    previous = resume_policy(old) if capability_version else (old or {}).get("policy", {})
     policy = resolve({} if policy is None else policy, space.get("research_policy", {}),
-                     {} if turn_policy is None else turn_policy, old.get("policy", {}) if old else {})
+                     {} if turn_policy is None else turn_policy, previous)
     sources = permitted_sources(sources, policy)
-    deep_search_enabled = bool(paper_search or web_search)
-    paper_search = paper_search and bool((PAPER_MCP | {"crossref"}).intersection(policy["tools"]))
-    web_search = web_search and bool((WEB_MCP | {"web", "openapi"}).intersection(policy["tools"]))
     if old:
         force_research = old.get("force_research", False)
-        requested_skills = old.get("requested_skills", ())
+        requested_skills = [*old.get("requested_modes", ()), *old.get("requested_skills", ())]
         mention_text = old.get("mention_text", "")
     if requested_skills and not set(requested_skills).issubset(policy.get("skills", requested_skills)):
         raise ValueError("指定技能已停用或超出当前权限，请重新选择。")
+    # A route is not an instruction to load into the model's domain skill prompt.
+    modes = [name for name in TURN_MODES if name in requested_skills]
+    requested_skills = [name for name in requested_skills if name not in TURN_MODES]
+    force_research = force_research or "research_mode" in modes
+    if "deep_search" in modes:
+        paper_search = old.get("paper_search", False) if old else True
+        web_search = old.get("web_search", False) if old else True
+    deep_search_enabled = bool(paper_search or web_search)
+    paper_search = paper_search and bool((PAPER_MCP | {"crossref"}).intersection(policy["tools"]))
+    web_search = web_search and bool((WEB_MCP | {"web", "openapi"}).intersection(policy["tools"]))
+    if "deep_search" in modes and not (paper_search or web_search):
+        raise ValueError("深度搜索没有可用的检索服务，请检查能力库和课题授权。")
+    # A legacy run without a capability snapshot predates the mode switches.
+    allowed_modes = policy.get("skills", TURN_MODES) if capability_version else TURN_MODES
+    if force_research and "research_mode" not in allowed_modes:
+        raise ValueError("研究模式已停用或超出当前权限。")
+    if deep_search_enabled and "deep_search" not in allowed_modes:
+        raise ValueError("深度搜索已停用或超出当前权限。")
     if restart_node:
         if not old:
             raise ValueError("缺少原任务。")
+        if old.get("research_engine") == "codex" and restart_node not in ("audit", "edit", "result", "plan"):
+            raise ValueError("Codex 独立执行取证和写作，请从制定计划或独立审查重新执行。")
         if not old.get("scope"):
             raise ValueError("旧任务没有可核对的资料快照，请重新发起研究。")
         history = old.get("history", "")
@@ -70,8 +105,10 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     # A retry needs content hashes now to decide whether checkpoints are valid.
     # New desktop turns wait for a source-consuming route on the worker.
     deferred = defer_versions and not old and bool(sources)
-    scope = snapshot(sources, config, paper_search, web_search, engine,
-                     metadata_only=deferred or (not requested_skills and not force_research and is_catalog_question(question)))
+    catalog = not modes and not requested_skills and not force_research and is_catalog_question(question)
+    scope = snapshot(sources, config, paper_search, web_search, engine, metadata_only=deferred or catalog)
+    if modes:
+        scope["requested_modes"] = modes
     if requested_skills:
         scope["requested_skills"] = list(requested_skills)
     if deferred:
@@ -93,7 +130,7 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
         conversation = recent_messages(space, runs[:end], allowed, bindings=bindings, budget=optional_room(config, question, history=True),
                                        live=None if deferred else versions(scope),
                                        for_map=material == "", report_only=material == "" and "报告" in question)
-        if material is None and sources and (requested_skills or force_research or not is_catalog_question(question)):
+        if material is None and sources and not catalog:
             leads = project_leads(space, runs[:end], allowed, question)
             if memory_records:
                 candidates, pages = match_records(space, runs[:end], memory_records, question, allowed)
@@ -111,8 +148,14 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     scope["context"] = content_id([session_id, history, preferences])
     context = dict(scope=scope, conversation=conversation, history=history, memory=memory,
                    session_id=session_id, preferences=preferences)
+    if "research_mode" not in allowed_modes:
+        context["research_disabled"] = True
+    if requested_skills or modes:
+        context["mention_text"] = mention_text
+    if modes:
+        context["requested_modes"] = modes
     if requested_skills:
-        context.update(requested_skills=list(requested_skills), mention_text=mention_text)
+        context["requested_skills"] = requested_skills
     if candidates:
         if deferred:
             context["_pending_recall"] = candidates
@@ -163,7 +206,7 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     if latest and old and latest["id"] != old["id"]:
         raise ValueError("该任务已有后续运行，请从最新记录续跑")
     run = dict(
-        **context, force_research=force_research,
+        **context, force_research=force_research, research_engine=config.get("research_engine", "native"),
         history_versions=bindings if deferred and any(bindings) else [], project_leads=leads,
         policy=policy, epoch=latest.get("epoch", 1)+1 if latest else 1,
         usage_before=deepcopy(((latest or {}).get("workflow") or {}).get("usage",
@@ -239,7 +282,8 @@ def execute_run(run, sources, config, key, theme, limit, emit, *, include_model_
     try:
         pending = run.pop("_pending_recall", [])
         if (pending or run.get("history_versions")) and (
-                run.get("requested_skills") or run.get("force_research") or not is_catalog_question(run["question"])):
+                run.get("requested_modes") or run.get("requested_skills") or run.get("force_research")
+                or not is_catalog_question(run["question"])):
             freeze_versions()
         if pending:
             activate(run, pending, budget=optional_room(config, run["question"], occupied=run.get("history", "")))

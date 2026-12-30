@@ -15,4 +15,5 @@ class SkillsPageMixin:
             self.workspace_stack.addWidget(self.skill_library)
         elif not (self.skill_library.editing or self.skill_library.creating):
             self.skill_library.reload(preferred=self.skill_library.current_key)
+        self.skill_library.back_to_chat.hide()
         self.workspace_stack.setCurrentWidget(self.skill_library)

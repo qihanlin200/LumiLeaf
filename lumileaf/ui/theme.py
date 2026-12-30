@@ -434,11 +434,12 @@ QPushButton#ResearchEvidencePoint:hover, QPushButton#ResearchEvidencePoint:focus
 QWidget#ResearchOverview { background: #101824; border: 1px solid #263345; border-radius: 10px; }
 QWidget#ResearchOverview:hover { border-color: #66ddda; }
 QLabel#ResearchTaskTitle { font-size: 16px; font-weight: 650; color: #eaf4ff; }
-QTextEdit#ResearchComposer QComboBox { padding: 2px 30px 2px 8px; min-height: 18px; }
-QTextEdit#ResearchComposer QPushButton { padding: 2px 10px; min-height: 18px; }
-QPushButton#ResearchSearchToggle { color: #a6b8ce; background: #101824; border: 1px solid #3c5369; border-radius: 7px; }
-QPushButton#ResearchSearchToggle:hover, QPushButton#ResearchSearchToggle:focus { border-color: #66ddda; }
-QPushButton#ResearchSearchToggle:checked { color: #66ddda; background: #172c38; border-color: #66ddda; }
+QTextEdit#ResearchComposer QComboBox { padding: 0; min-height: 18px; border: none; background: transparent; }
+QTextEdit#ResearchComposer QWidget#ComposerFooter { background: transparent; }
+QPushButton#ResearchSend { padding: 0; min-height: 18px; border: none; border-radius: 10px;
+    background: #66ddda; color: #101824; font-size: 21px; font-weight: bold; }
+QPushButton#ResearchSend:hover { background: #88edea; }
+QPushButton#ResearchSend:disabled { background: #2a3d50; color: #8096a9; }
 QCheckBox#ResearchCheckBox { spacing: 8px; padding: 4px 2px; }
 QCheckBox#ResearchCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; border: 1px solid #8da5bb; background: #101824; }
 QCheckBox#ResearchCheckBox::indicator:checked { border-color: #66ddda; background: #66ddda; }
@@ -632,7 +633,6 @@ QComboBox#AnalysisMode::drop-down { background: transparent; border: none; width
 QComboBox#AnalysisMode::down-arrow { image: url("__ANALYSIS_ARROW__"); width: 12px; height: 12px; }
 QComboBox#AnalysisMode QAbstractItemView { border: 1px solid #2b4053; }
 QComboBox#AnalysisMode QAbstractItemView::item { padding: 4px 8px 4px 5px; }
-QComboBox#ResearchModelPicker QAbstractItemView::item { min-height: 22px; padding: 4px 8px; }
 QComboBox#FontPicker { min-height: 24px; }
 QComboBox#FontPicker QAbstractItemView::item { min-height: 24px; padding: 8px 12px; }
 QFrame#FontSizePicker { background: #101824; border: 1px solid #34475b; border-radius: 7px; }
@@ -646,8 +646,8 @@ QSpinBox QLineEdit { background: transparent; border: none; padding: 0; min-heig
 QSpinBox { padding-right: 28px; min-height: 22px; max-height: 22px; }
 QSpinBox::up-button { subcontrol-origin: border; subcontrol-position: top right; width: 24px; border-left: 1px solid #34475b; }
 QSpinBox::down-button { subcontrol-origin: border; subcontrol-position: bottom right; width: 24px; border-left: 1px solid #34475b; }
-QWidget#SettingsScrollContent QSpinBox::up-arrow, QDialog#SkillEditor QSpinBox::up-arrow { image: url("__STEP_UP__"); width: 13px; height: 13px; }
-QWidget#SettingsScrollContent QSpinBox::down-arrow, QDialog#SkillEditor QSpinBox::down-arrow { image: url("__STEP_DOWN__"); width: 13px; height: 13px; }
+QWidget#SettingsScrollContent QSpinBox::up-arrow, QDialog#SkillEditor QSpinBox::up-arrow, QSpinBox#ModelContextWindow::up-arrow { image: url("__STEP_UP__"); width: 13px; height: 13px; }
+QWidget#SettingsScrollContent QSpinBox::down-arrow, QDialog#SkillEditor QSpinBox::down-arrow, QSpinBox#ModelContextWindow::down-arrow { image: url("__STEP_DOWN__"); width: 13px; height: 13px; }
 QTextBrowser#Quote { background: transparent; border: none; color: #afc4d5; padding: 0; }
 QPushButton#QuoteClose { background: #203b48; color: #b9d8dd; border: 1px solid #3d5e6a; border-radius: 12px; padding: 0; min-height: 0; font-size: 17px; }
 QPushButton#QuoteClose:hover { background: #365866; color: #ffffff; border-color: #66ddda; }
@@ -703,6 +703,64 @@ QLabel#SettingsFieldDetail { color: #93a4ba; font-size: 12px; }
 QPushButton#SettingsSaveButton { background: #66ddda; color: #092426; border-color: #66ddda; font-weight: 600; }
 QPushButton#SettingsSaveButton:hover { background: #8ce9e6; }
 QFrame#SettingsDivider { color: #344b62; background: #344b62; max-height: 1px; margin: 12px 0; }
+QFrame#ModelDetails, QFrame#ModelSheet { background: #101e2c; border: 1px solid #2c3d50; border-radius: 13px; }
+QFrame#ModelSheet { border-color: #3c5369; }
+QDialog#ModelEditor, QDialog#ApiEditor, QScrollArea#ModelOverlay, QScrollArea#ModelOverlay > QWidget { background: transparent; border: none; }
+QWidget#ModelShade { background: rgba(2,10,18,124); }
+QScrollArea#ModelIndex, QScrollArea#ModelIndex > QWidget { background: transparent; border: none; }
+QFrame#ModelRule { background: #263c4f; border: none; }
+QLabel#ModelHeading { font-size: 19px; font-weight: 650; color: #eef5ff; }
+QLabel#ModelSection, QLabel#ModelProviderHeading, QLabel#ModelRowName, QLabel#ModelRowSelected { font-size: 14px; font-weight: 600; }
+QLabel#ModelRowSelected { color: #66ddda; }
+QLabel#ModelHint, QLabel#SettingsConnectionStatus { font-size: 12px; color: #a6b8ce; }
+QLabel#ModelValue, QLabel#ModelFieldTitle { font-size: 13px; font-weight: 500; }
+QLabel#ModelProp { color: #a6b8ce; min-height: 22px; }
+QLabel#ModelDefaultBadge { background: #18464b; color: #8ce9e6; border-radius: 5px; font-size: 11px; padding: 3px 7px; }
+QLabel#ModelBrand, QLabel#ModelSheetIcon { background: #17313c; border-radius: 9px; }
+QLabel#ModelBrand[brand="deepseek"] { background: #182d43; }
+QLabel#ModelBrand[brand="openai"] { background: #183333; }
+QLabel#ModelBrand[brand="gemini"], QLabel#ModelBrand[brand="custom"] { background: #232d46; }
+QLabel#ModelTestError { color: #ffb376; }
+QLabel#ModelTestPassed { color: #78deb9; }
+QPushButton#ModelAdd { background: #66ddda; color: #092426; border-color: #66ddda; font-size: 14px; font-weight: 650; padding: 8px 15px; }
+QPushButton#ModelAdd:hover { background: #8ce9e6; }
+QFrame#ModelModeSwitch { border: 1px solid #2c3d50; border-radius: 8px; background: #0c1521; }
+QPushButton#ModelMode { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 4px 12px; font-size: 12px; color: #a6b8ce; }
+QPushButton#ModelMode:hover { color: #e4ebf5; }
+QPushButton#ModelMode:checked { border-color: #305663; background: #17313c; color: #8ce9e6; font-weight: 600; }
+QPushButton#ModelMode:focus { border-color: #66ddda; }
+QPushButton#ModelRow { padding: 0; min-height: 67px; border: 1px solid transparent; border-radius: 10px; background: transparent; }
+QPushButton#ModelRow[grouped="true"] { min-height: 40px; }
+QPushButton#ModelRow:hover, QPushButton#ModelRow:focus { background: #172938; border-color: #34475b; }
+QPushButton#ModelRow:checked { background: #103039; border-color: #21646c; }
+QPushButton#ModelRow:checked:focus { border-color: #66ddda; }
+QPushButton#ModelEdit, QPushButton#TestModelConnection { padding: 6px 11px; border-radius: 7px; }
+QPushButton#ModelMore, QPushButton#ModelClose, QPushButton#ModelTransfer, QPushButton#ModelAdvanced,
+QPushButton#ModelLink, QPushButton#ModelLinked { color: #a6b8ce; background: transparent; border-color: transparent; padding: 3px; }
+QPushButton#ModelTransfer { padding-right: 22px; }
+QPushButton#ModelMore::menu-indicator { image: none; width: 0; }
+QPushButton#ModelMore { min-width: 23px; }
+QPushButton#ModelClose { font-size: 20px; min-width: 24px; }
+QPushButton#ModelLink, QPushButton#ModelLinked { padding: 1px 0; text-align: left; color: #66ddda; }
+QPushButton#ModelLinked { color: #e4ebf5; min-height: 29px; }
+QPushButton#ModelLink:hover, QPushButton#ModelLink:focus { color: #8ce9e6; text-decoration: underline; }
+QPushButton#ModelLinked:hover, QPushButton#ModelLinked:focus, QPushButton#ModelMore:hover,
+QPushButton#ModelTransfer:hover, QPushButton#ModelClose:hover, QPushButton#ModelAdvanced:hover { color: #8ce9e6; background: #172938; }
+QFrame#ModelSheet QComboBox { background: #0c1521; color: #e4ebf5; min-height: 24px; border-radius: 7px; }
+QFrame#ModelSheet QComboBox::drop-down { background: transparent; border: none; }
+QDialog#ModelEditor QLineEdit#ProfileName, QDialog#ModelEditor QLineEdit#ModelName,
+QDialog#ModelEditor QComboBox#ModelConnection, QDialog#ModelEditor QComboBox#ModelProvider,
+QDialog#ModelEditor QLineEdit#ModelEndpoint, QDialog#ModelEditor QLineEdit#SavedModelEndpoint,
+QDialog#ModelEditor QLineEdit#ModelKey { min-height: 27px; font-size: 14px; padding-top: 9px; padding-bottom: 9px; }
+QDialog#ModelEditor QLabel#ModelSection { font-size: 15px; font-weight: 600; }
+QDialog#ModelEditor QLabel#ModelFieldTitle { font-size: 14px; }
+QDialog#ModelEditor QLabel#ModelHeading { font-size: 20px; }
+QLineEdit#ModelKey { lineedit-password-character: 8226; }
+QDialog#ModelEditor QPushButton#SettingsSaveButton, QDialog#ModelEditor QPushButton#CancelModelEdit { padding: 9px 17px; }
+QFrame#ModelSheet QLineEdit:read-only { color: #a6b8ce; }
+QFrame#ModelSheet QCheckBox { spacing: 8px; }
+QFrame#ModelSheet QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #91aabd; border-radius: 4px; background: #101824; }
+QFrame#ModelSheet QCheckBox::indicator:checked { border-color: #66ddda; background: #66ddda; image: url("__SKILL_CHECK__"); }
 '''
 
 

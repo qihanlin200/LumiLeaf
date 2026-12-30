@@ -28,7 +28,7 @@ class AgentSkillTests(unittest.TestCase):
 
     def test_all_bundled_documents_have_standard_names(self):
         folders = [*skills.BUNDLED.glob("*/SKILL.md"), *domain_registry.DOMAIN_ROOT.glob("*/SKILL.md")]
-        self.assertEqual(len(folders), 20)
+        self.assertEqual(len(folders), 22)
         for path in folders:
             doc = skills.read(path.parent)
             self.assertEqual(path.parent.name, doc.name)

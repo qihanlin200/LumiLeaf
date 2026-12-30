@@ -120,11 +120,19 @@ def run_example(key):
 
 
 def skill_example(entry):
-    from .capabilities import SYSTEM_CATEGORIES, method_profile
+    from .capabilities import SYSTEM_CATEGORIES, TURN_MODES, method_profile
     from .domain_registry import load_domain_skill
     from .skill_library import read_skill
 
     question = entry.when or entry.description
+    if entry.id in TURN_MODES:
+        from .service import prepare_run
+        sample = "@" + entry.name + " 比较两篇论文的实验设计"
+        run = prepare_run({"id": "sample"}, [], "比较两篇论文的实验设计", {},
+                          requested_skills=[entry.id], mention_text=sample)
+        require(run["force_research"] if entry.id == "research_mode" else run["academic"])
+        result = "已选择研究流程" if run["force_research"] else "已识别外部检索请求"
+        return dict(sample=sample, output=result + "。仅验证本轮调用方式，未联网或调用模型。")
     if entry.system:
         prompt = read_skill(entry.id, SYSTEM_CATEGORIES[entry.id])["spec"]["prompt"]
     else:

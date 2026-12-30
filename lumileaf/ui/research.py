@@ -13,11 +13,12 @@ from uuid import uuid4
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QRunnable, QSignalBlocker, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QTabBar,
+    QApplication, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QTabBar,
     QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTabWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from lumileaf.services.identity import KEYRING_SERVICE
+from lumileaf.services import research_engines
 from lumileaf.services.themes import get_theme
 from lumileaf.logger import get_logger
 from lumileaf.services.lazy import fitz, keyring
@@ -35,7 +36,7 @@ from lumileaf.research_agent.report_format import report_title, section_title, s
 from lumileaf.research_agent.report_tools import comparisons
 from lumileaf.ui.report_charts import chart_widget
 from lumileaf.ui.research_activity import ModelOutput, ResearchThinking, WorkflowPanel
-from lumileaf.research_agent.service import execute_run, prepare_run
+from lumileaf.research_agent.service import execute_run, prepare_run, resume_policy
 from lumileaf.research_agent.restart import resolve_restart, label as restart_label
 from lumileaf.research_agent.memory import validate_history
 from lumileaf.research_agent.notebook import Notebook, rows as memory_rows
@@ -47,7 +48,8 @@ from lumileaf.research_agent.policy import DEFAULTS, configured_limits, read_pol
 from lumileaf.research_agent import CITATION, RunLimit, space_title
 from lumileaf.services.research_pdf import PDFDownloadBlocked, download_citation_pdf
 from lumileaf.ui.research_report import ReportPage, ResearchReportBrowser, report_note
-from lumileaf.ui.dropdown import Dropdown
+from lumileaf.ui.research_pickers import ChatPicker, EFFORTS, engine_icon
+from lumileaf.ui.capability_labels import display_entry
 from lumileaf.ui.composer import QuestionEdit
 from lumileaf.ui.skill_mentions import SkillMentions, skill_choices
 from lumileaf.ui.close_button import CloseButton
@@ -506,36 +508,29 @@ class ResearchWorkspace(QWidget):
         self.memory_page.inspect_requested.connect(lambda: self.sidebar_toggle.setChecked(False))
         self.memory_page.hide()
         work.addWidget(self.memory_page, 1)
-        self.composer = QuestionEdit(footer_height=32)
+        self.composer = QuestionEdit(footer_height=40)
         self.composer.footer_layout.setContentsMargins(4, 2, 4, 2)
         self.composer.setObjectName("ResearchComposer")
-        self.composer.setPlaceholderText("向研究 Agent 提问，输入 @ 选择技能…")
+        self.composer.setPlaceholderText("输入你的问题…")
         self.composer.setMaximumHeight(150)
         self.composer.submitRequested.connect(self.start)
-        self.send = button("发送 ↑", self.send_or_stop, "Primary")
-        self.models = Dropdown()
-        self.models.setObjectName("ResearchModelPicker")
-        self.models.setAccessibleName("研究使用的模型")
-        self.models.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.models.setMinimumContentsLength(8)
-        self.models.setMaximumWidth(220)
+        self.send = button("↑", self.send_or_stop, "ResearchSend")
+        self.send.setFixedSize(35, 35)
+        self.send.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.engines = ChatPicker(self, engine=True)
+        for key, name in research_engines.NAMES.items():
+            self.engines.addItem(engine_icon(key), name, key)
+        self.engines.setPlaceholderText("选择引擎")
+        self.models = ChatPicker(self)
         self.refresh_models()
-        self.composer.footer_layout.addWidget(self.models)
-        self.deep_search = QPushButton("深度搜索")
-        self.deep_search.setToolTip("允许按需检索论文和网页，仍遵守课题权限和本轮资料范围")
-        self.research_mode = QPushButton("研究模式")
-        self.research_mode.toggled.connect(self.update_composer_hint)
-        self.research_mode.setToolTip("直接启动研究工作流。关闭深度搜索时只使用本地资料")
-        for toggle in (self.deep_search, self.research_mode):
-            toggle.setObjectName("ResearchSearchToggle")
-            toggle.setCheckable(True)
-            self.composer.footer_layout.addWidget(toggle)
         self.composer.footer_layout.addStretch()
-        for control in (self.models, self.deep_search, self.research_mode, self.send):
-            control.setFixedHeight(28)
-        self.composer.footer_layout.addWidget(self.send)
+        for control in (self.engines, self.models, self.send):
+            self.composer.footer_layout.addWidget(control)
+        self.composer.textChanged.connect(self.update_send)
+        self.refresh_engine()
         work.addWidget(self.composer)
         self.skill_picker = SkillMentions(self, self.composer, self.available_skills)
+        self.skill_picker.manage_requested.connect(self.manage_capabilities)
 
         self.detail_slot = QStackedWidget()
         self.detail_slot.setMinimumWidth(265)
@@ -624,16 +619,45 @@ class ResearchWorkspace(QWidget):
         else:
             self.switch_space()
 
+    def refresh_engine(self):
+        try:
+            self.selected_engine = research_engines.load(self.window.library.root)[0]
+        except (OSError, ValueError):
+            self.selected_engine = ""
+        self.update_composer_hint()
+
+    def switch_engine(self, engine):
+        root = self.window.library.root
+        try:
+            _, path = research_engines.load(root)
+            if engine == "codex" and not research_engines.executable(path):
+                raise ValueError("请在连接器中选择本机 Codex CLI 程序。")
+            research_engines.save(root, engine, path)
+        except (OSError, ValueError) as exc:
+            self.window.error(f"未能切换执行引擎。{exc}")
+        self.refresh_engine()
+
+    def manage_capabilities(self):
+        self.skill_picker.hide()
+        self.window.toggle_skills()
+        library = self.window.skill_library
+        library.back_to_chat.show()
+        if not (library.editing or library.creating):
+            library.open_tab("method", ("entry", "research_mode"))
+
     def refresh_models(self):
         selected = self.models.currentData()
-        self.models.clear()
-        for profile in self.window.profile_config["profiles"]:
-            if profile["model"].strip():
-                self.models.addItem(profile["model"], profile["id"])
-                self.models.setItemData(self.models.count() - 1, profile["name"], Qt.ItemDataRole.ToolTipRole)
+        self.models.set_profiles(self.window.profile_config)
+        active = self.window.profile_config["active_id"]
+        if selected == getattr(self, "_last_default_model", None):
+            selected = active
+        self._last_default_model = active
         index = self.models.findData(selected)
+        if index < 0:
+            index = self.models.findData(active)
         self.models.setCurrentIndex(max(0, index))
         self.models.setPlaceholderText("请配置模型")
+        self.models.refresh_label()
 
     def detail_tab_menu(self, point):
         bar = self.tabs.tabBar()
@@ -1205,8 +1229,7 @@ class ResearchWorkspace(QWidget):
         self.subtask_cache = None
         if save_draft and self.visible_space and self.visible_space in self.spaces:
             self.drafts[(self.visible_space["id"], self.visible_session)] = (
-                self.composer.toPlainText(), self.deep_search.isChecked(), self.research_mode.isChecked(),
-                self.skill_picker.bindings.copy())
+                self.composer.toPlainText(), self.skill_picker.bindings.copy())
             for identifier, (*_, card) in self.turn_rows.items():
                 choices = card.clarification
                 if choices:
@@ -1216,12 +1239,10 @@ class ResearchWorkspace(QWidget):
         self.refresh_sessions(reveal=True)
         self.visible_session = self.visible_space["session_id"] if self.visible_space else None
         key = (self.visible_space["id"], self.visible_session) if self.visible_space else None
-        text, deep, research, bindings = self.drafts.get(key, ("", False, False, {}))
+        text, bindings = self.drafts.get(key, ("", {}))
         self.skill_picker.hide()
         self.skill_picker.bindings = bindings.copy()
         self.composer.setPlainText(text)
-        self.deep_search.setChecked(deep)
-        self.research_mode.setChecked(research)
         self.detail_run = None
         self.open_at_bottom = True
         self.close_detail()
@@ -1506,22 +1527,35 @@ class ResearchWorkspace(QWidget):
             return
         question = old["question"] if old else clarification or question
         if old:
-            requested = old.get("requested_skills", [])
+            requested = [*old.get("requested_modes", ()), *old.get("requested_skills", ())]
         if not question:
             return
         profile_id = self.models.currentData()
         profile = next((item for item in self.window.profile_config["profiles"] if item["id"] == profile_id),
                        self.window.config)
         config = dict(profile)
-        force_research = old.get("force_research", False) if old else self.research_mode.isChecked()
+        # Keep old stage settings on disk for compatibility, never override the chat selector.
+        config.pop("stage_reasoning", None)
+        effort = EFFORTS[self.models.level()]
+        if old and old.get("model_profile_id") == profile_id:
+            effort = old.get("chat_effort", effort)
+        if effort:
+            config["reasoning_effort"] = effort
+        force_research = old.get("force_research", False) if old else "research_mode" in requested
         map_requested = mindmap_request(question) is not None
         catalog = not requested and not force_research and is_catalog_question(question)
+        if not catalog and not map_requested:
+            try:
+                research_engines.configure(self.window.library.root, config, old)
+            except (OSError, ValueError) as exc:
+                self.window.error(f"无法启动研究。{exc}")
+                return
         if not catalog and not config.get("model", "").strip():
             self.window.error("请在系统设置中配置研究使用的模型。")
             return
         paper_search = (old.get("paper_search", old.get("academic", False))
-                        if old else self.deep_search.isChecked())
-        web_search = old.get("web_search", False) if old else self.deep_search.isChecked()
+                        if old else "deep_search" in requested)
+        web_search = old.get("web_search", False) if old else "deep_search" in requested
         try:
             key = "" if catalog else keyring.get_password(KEYRING_SERVICE, config.get("key_account", "api")) or ""
         except Exception:
@@ -1536,26 +1570,24 @@ class ResearchWorkspace(QWidget):
             self.spaces.append(space)
             self.add_space_item(space["name"])
             self.space_list.setCurrentRow(len(self.spaces) - 1)
-            self.deep_search.setChecked(web_search or paper_search)
-            self.research_mode.setChecked(force_research)
             self.composer.setPlainText(original if requested else question)
         try:
             explicit = configured_limits(self.window.library.root, space["id"], space.get("research_policy", {}))
             policy = resolve(read_policy(self.window.library.root, space["id"]),
-                             space.get("research_policy", {}), old.get("policy", {}) if old else {})
+                             space.get("research_policy", {}), resume_policy(old))
             target = (space["id"], space.get("session_id", "default"))
             pending = getattr(getattr(self.window, "skill_library", None), "turns", {})
             turn = deepcopy(pending.get(target, {}))
             settings = capabilities.runtime_settings(
                 capabilities.load_profiles(self.window.library.root), space["id"], turn)
 
-            for key in requested:
-                if key not in settings["skills"] or key not in policy.get("skills", settings["skills"]):
-                    self.window.statusBar().showMessage(f"技能 {key} 已停用或当前课题不可用，请重新选择。", 8000)
+            for skill_id in requested:
+                if skill_id not in settings["skills"] or skill_id not in policy.get("skills", settings["skills"]):
+                    name = display_entry(capabilities.CATALOG[skill_id]).name if skill_id in capabilities.CATALOG else skill_id
+                    self.window.statusBar().showMessage(f"能力 {name} 已停用或当前课题不可用，请重新选择。", 8000)
                     return
 
             def confirm(item):
-                from .capability_labels import display_entry
                 item = display_entry(item)
                 if item.operation:
                     dialog = QMessageBox(self)
@@ -1596,6 +1628,7 @@ class ResearchWorkspace(QWidget):
                 paper_search=paper_search, web_search=web_search, force_research=force_research,
                 engine=old.get("search_engine", "bing") if old else
                 self.window.profile_config.get("brightdata_engine", "bing"))
+            run.update(model_profile_id=profile_id, chat_effort=effort)
         except (OSError, ValueError) as exc:
             self.window.error(f"无法启动研究。{exc}")
             return
@@ -1879,25 +1912,31 @@ class ResearchWorkspace(QWidget):
             self.render_chat()
 
     def update_composer_hint(self):
-        if self.active_here() and self.is_research(self.active[1]):
+        here = self.active_here()
+        if here and self.is_research(self.active[1]):
             hint = "回车追问，或输入「查看进度」「暂停研究」「继续研究」「结束并总结」"
-        elif self.research_mode.isChecked():
-            hint = "输入研究问题，输入 @ 选择技能…"
         else:
-            hint = "向研究 Agent 提问，输入 @ 选择技能…"
+            hint = "输入你的问题…"
+        engine = self.active[1].get("research_engine", "native") if here else self.selected_engine
+        self.engines.setCurrentIndex(self.engines.findData(engine))
+        self.engines.setEnabled(not here)
+        self.models.setEnabled(not here)
         self.composer.setPlaceholderText(hint)
 
-    def render(self):
+    def update_send(self):
         here = self.active_here()
         busy = self.active and not here
         stopping = here and self.active[2].stop.is_set()
-        self.send.setText("正在停止…" if stopping else "停止 ■" if here else "发送 ↑")
-        self.send.setEnabled(not stopping and not busy)
-        self.deep_search.setEnabled(not here)
-        self.research_mode.setEnabled(not here)
-        self.update_composer_hint()
+        self.send.setText("…" if stopping else "■" if here else "↑")
+        self.send.setAccessibleName("正在停止" if stopping else "停止" if here else "发送")
+        draft = self.composer.toPlainText().strip()
+        self.send.setEnabled(not stopping and not busy and (here or draft not in ("", "@", "＠")))
         self.send.setToolTip("其他会话正在研究，完成后可发送。" if busy else
-                             f"停止运行 {self.active[1]['id'][:8]}" if here else "")
+                             f"停止运行 {self.active[1]['id'][:8]}" if here else "发送")
+
+    def render(self):
+        self.update_send()
+        self.update_composer_hint()
         self.render_chat()
         if self.detail_run and self.detail_slot.currentWidget() is self.detail:
             self.render_detail()

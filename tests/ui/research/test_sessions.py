@@ -331,13 +331,11 @@ class SessionTests(WindowTestCase):
     def test_nested_plus_adds_to_its_own_topic_and_preserves_other_draft(self):
         w = self.w
         tree = w.space_list
-        self.assertFalse(w.deep_search.isChecked() or w.research_mode.isChecked())
+        self.assertFalse(w.composer.toPlainText())
         with patch.object(w, "ask_topic_name", return_value="另一个课题"):
             w.create_space()
         second = w.selected()
-        w.composer.setPlainText("别的草稿")
-        w.deep_search.click()
-        w.research_mode.click()
+        w.composer.setPlainText("@深度搜索 @研究模式 别的草稿")
         first = tree.topLevelItem(0)
         first.setExpanded(False)
         with patch.object(w, "ask_topic_name", side_effect=AssertionError("新会话无需命名")):
@@ -348,15 +346,15 @@ class SessionTests(WindowTestCase):
         self.assertEqual(first.childCount(), 2)
         self.assertEqual(tree.currentItem().text(0), "新会话")
         self.assertEqual(len(second["sessions"]), 1)
-        self.assertFalse(w.deep_search.isChecked() or w.research_mode.isChecked())
+        self.assertFalse(w.composer.toPlainText())
         with patch.object(w, "ask_topic_name", return_value="新名称"):
             tree.itemDoubleClicked.emit(tree.currentItem(), 0)
         self.assertEqual(current_session(self.space)["name"], "新名称")
         w.topic_search.setText("另一个")
         self.assertTrue(first.isHidden())
         tree.setCurrentRow(1)
-        self.assertEqual(w.composer.toPlainText(), "别的草稿")
-        self.assertTrue(w.deep_search.isChecked() and w.research_mode.isChecked())
+        self.assertEqual(w.composer.toPlainText(), "@深度搜索 @研究模式 别的草稿")
+        self.assertEqual(w.skill_picker.extract(w.composer.toPlainText()), ("别的草稿", ["deep_search", "research_mode"]))
 
     def test_title_from_first_question_only_and_manual_override(self):
         self.assertEqual(current_session(self.space)["name"], "新会话")
@@ -529,17 +527,17 @@ class SessionTests(WindowTestCase):
         self.assertEqual(bar.value(), position)
         self.assertLess(position, bar.maximum())
 
-    def test_composer_toggles_are_independent_and_force_skips_classification(self):
+    def test_mentions_are_independent_and_force_skips_classification(self):
         w = self.w
-        self.assertEqual([b.text() for b in w.composer.findChildren(QPushButton, "ResearchSearchToggle")],
-                         ["深度搜索", "研究模式"])
-        w.deep_search.click()
-        run = self.submit("你好", self.chat)
+        self.assertFalse(w.composer.findChildren(QPushButton, "ResearchSearchToggle"))
+        w.composer.setPlainText("@深度搜索 查找相关论文")
+        with patch.object(self.window.pool, "start"):
+            w.start()
+        run = w.active[1]
+        self.assertEqual(run["question"], "查找相关论文")
         self.assertTrue(run["paper_search"] and run["web_search"])
         self.assertFalse(run["force_research"])
-        self.assertEqual(run["workflow"]["mode"], "chat")
-        w.deep_search.click()
-        w.research_mode.click()
+        w.on_event("done", ("已停止", ""))
         prompts = []
         def model(config, key, messages, **kwargs):
             prompts.append(messages[0]["content"])
@@ -550,7 +548,7 @@ class SessionTests(WindowTestCase):
                                        tasks=[dict(title="读材料", question="材料", query="private",
                                                    goals=[1], depends_on=[])]))
             return "{}"
-        run = self.submit("当前我的知识库有哪些资料？", model)
+        run = self.submit("@研究模式 当前我的知识库有哪些资料？", model)
         self.assertTrue(run["force_research"])
         self.assertFalse(run["paper_search"] or run["web_search"])
         self.assertIn("仅定位用户", prompts[0])
@@ -558,7 +556,12 @@ class SessionTests(WindowTestCase):
         self.assertNotIn("判断用户当前的意图", str(prompts))
         self.assertEqual(run["workflow"]["mode"], "research")
         self.assertTrue(w.is_research(run))
-        self.assertTrue(w.research_mode.isChecked())
+        self.assertEqual(run["requested_modes"], ["research_mode"])
+        self.assertNotIn("requested_skills", run)
+        self.assertFalse(w.composer.toPlainText())
+        normal = self.submit("你好", self.chat)
+        self.assertFalse(normal["force_research"] or normal["academic"])
+        self.assertEqual(normal["workflow"]["mode"], "chat")
 
     def test_worker_removes_stale_derived_answers_from_saved_history(self):
         sources = self.space["sources"]
@@ -673,8 +676,6 @@ class SessionTests(WindowTestCase):
         prior = self.submit("解释上下文自进化", self.chat)
         self.assertFalse(w.findChildren(MindmapCanvas))
         original = prior["answer"]
-        w.research_mode.setChecked(True)
-        w.deep_search.setChecked(True)
         requests = []
 
         def model(config, key, messages, **options):
@@ -873,10 +874,9 @@ class SessionTests(WindowTestCase):
         from tests.test_research_restart import actor
         w = self.w
         self.space["sources"][0].update(title="Alpha", text="Alpha 增量更新。")
-        w.research_mode.setChecked(True)
         w.composer.setFocus()
         self.app.processEvents()
-        w.composer.insertPlainText("@game")
+        w.composer.insertPlainText("@研究模式 @game")
         QTest.keyClick(w.composer, Qt.Key.Key_Return)
         w.composer.insertPlainText("如何实现 Alpha？")
         run = self.run_action(w.start, actor([]))
@@ -894,9 +894,7 @@ class SessionTests(WindowTestCase):
         w = self.w
         calls = []
         self.space["sources"][0].update(title="Alpha", text="Alpha 增量更新。")
-        w.research_mode.setChecked(True)
-        w.deep_search.setChecked(False)
-        first = self.submit("如何实现 Alpha？", actor(calls))
+        first = self.submit("@研究模式 如何实现 Alpha？", actor(calls))
         self.assertEqual(first["status"], "已完成", (first["answer"], calls))
         first_events = list(first["trace"])
         index = next(iter(first["trace_models"]))
@@ -925,9 +923,7 @@ class SessionTests(WindowTestCase):
         calls = []
         w = self.w
         self.space["sources"][0].update(title="Alpha", text="Alpha 增量更新。")
-        w.research_mode.setChecked(True)
-        w.deep_search.setChecked(False)
-        first = self.submit("如何实现 Alpha？", actor(calls))
+        first = self.submit("@研究模式 如何实现 Alpha？", actor(calls))
         first.update(status="运行中", answer="")
         first["workflow"].pop("publication")
         first["workflow"].update(phase="审查", path_step="audit")
@@ -948,10 +944,8 @@ class SessionTests(WindowTestCase):
     def test_main_chat_discloses_empty_library_model_answer(self):
         from tests.test_research_restart import actor
         self.space["sources"].clear()
-        self.w.research_mode.setChecked(True)
-        self.w.deep_search.setChecked(False)
         calls = []
-        run = self.submit("解释一下 Alpha。", actor(calls))
+        run = self.submit("@研究模式 解释一下 Alpha。", actor(calls))
         self.assertEqual(calls, ["model"])
         self.assertEqual(run["status"], "已完成")
         self.assertFalse(self.w.is_research(run))
@@ -960,8 +954,6 @@ class SessionTests(WindowTestCase):
 
     def test_lookup_miss_discloses_model_answer_in_saved_chat(self):
         from tests.test_research_restart import actor
-        self.w.research_mode.setChecked(False)
-        self.w.deep_search.setChecked(False)
         calls = []
         run = self.submit("Alpha 怎么更新？", actor(calls))
         self.assertEqual(run["status"], "已完成")
@@ -977,8 +969,7 @@ class SessionTests(WindowTestCase):
         from threading import Event
         w = self.w
         self.space["sources"][0].update(title="Alpha", text="Alpha uses incremental updates.")
-        w.research_mode.setChecked(True)
-        w.composer.setPlainText("如何实现 Alpha？")
+        w.composer.setPlainText("@研究模式 如何实现 Alpha？")
         proceed = Event()
         draft = Event()
 

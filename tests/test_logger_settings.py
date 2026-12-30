@@ -92,10 +92,18 @@ class LoggerSettingsTests(unittest.TestCase):
                     self.assertIn("保留这一行", exported.read("lumileaf.log").decode())
                 with patch("lumileaf.ui.settings.keyring.get_password", return_value=""), \
                      patch("lumileaf.ui.settings.keyring.set_password"):
-                    from PySide6.QtWidgets import QDialog, QFormLayout
-                    dialog = QDialog(window)
-                    save = window.build_model_settings(dialog, QFormLayout(dialog))
-                    save()
+                    from PySide6.QtWidgets import QListWidget
+                    from lumileaf.ui.model_settings import ModelSettings
+                    from lumileaf.ui.model_editors import ModelEditor
+                    panel = window.settings()
+                    panel.findChild(QListWidget, "SettingsNavigation").setCurrentRow(1)
+                    page = panel.findChild(ModelSettings)
+                    editor = ModelEditor(page)
+                    editor.endpoint.setText("http://localhost:8000/v1")
+                    editor.no_key.setChecked(True)
+                    editor.model.setText("test-model")
+                    editor.save()
+                    self.assertEqual(library.config()["profiles"][0]["model"], "test-model")
                 self.assertEqual(library.config()["log_size_mb"], 4)
                 self.assertEqual(library.config()["log_retention_days"], 7)
             finally:

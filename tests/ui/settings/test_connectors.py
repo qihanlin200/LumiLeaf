@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -7,7 +8,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QLineEdit, QListWidget, QPushButton
 
 from lumileaf.research_agent import capabilities as cap
-from lumileaf.services import agent_connectors, codex_bridge
+from lumileaf.services import agent_connectors, codex_bridge, research_engines
 from lumileaf.services.external_access import AccessStore
 from lumileaf.ui.agent_connectors import AgentDialog
 from tests.test_codex_skills import write_skill
@@ -114,6 +115,44 @@ class ConnectorTests(WindowTestCase):
         self.assertEqual(codex_bridge.status(), "absent")
         self.assertTrue((self.folder / "SKILL.md").exists())
         self.assertEqual(cap.load_profiles(self.library.root)["codex_skills"], str(self.source))
+
+    def test_engine_selection_reaches_research_without_a_skill_install(self):
+        self.window.config.update(model="deepseek-flash", endpoint="https://api.deepseek.com")
+        with patch.object(research_engines, "executable", return_value="/mock/codex"):
+            self.panel.refresh_connectors()
+            self.app.processEvents()
+            self.agent_click("切换到 Codex")
+            self.assertEqual(research_engines.load(self.library.root), ("codex", ""))
+            self.assertEqual(codex_bridge.status(), "absent")
+            self.assertNotIn("codex_skills", cap.load_profiles(self.library.root))
+            self.panel.back.click()
+            self.window.toggle_research()
+            w = self.window.research_workspace
+            self.app.processEvents()
+            self.assertTrue(w.engines.isVisible())
+            self.assertEqual(w.engines.currentData(), "codex")
+            w.composer.setPlainText("你好")
+            with patch("lumileaf.services.codex_runtime.run_turn", return_value="你好，欢迎提问。") as turn:
+                w.start()
+                deadline = time.monotonic() + 6
+                while w.active and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(.01)
+            self.assertIsNone(w.active)
+            self.assertFalse(self.errors)
+            turn.assert_called_once()
+            config, key = turn.call_args.args[:2]
+            self.assertEqual((config["model"], key), ("deepseek-flash", "test"))
+            self.assertEqual(config["codex_executable"], "/mock/codex")
+            run = w.selected()["runs"][-1]
+            self.assertEqual(run["research_engine"], "codex")
+            self.assertEqual(run["answer"], "你好，欢迎提问。")
+            self.window.settings()
+            self.app.processEvents()
+            self.agent_click("切换到 LumiLeaf")
+            self.assertEqual(research_engines.load(self.library.root), ("native", ""))
+            self.assertEqual(w.engines.currentData(), "native")
+            self.assertNotIn("Codex", w.composer.placeholderText())
 
     def test_custom_and_claude_are_independent(self):
         directory = Path(self.temp.name) / "My Agent" / "skills"

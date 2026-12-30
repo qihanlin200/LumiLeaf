@@ -7,6 +7,8 @@ from lumileaf.research_agent.capabilities import CATALOG, DOMAIN_NAMES
 
 # English title and short Chinese subtitle, keyed by stable capability ID.
 LABELS = {
+    "research_mode": ("Research Mode", "研究模式 · 拆解问题，综合文献形成报告"),
+    "deep_search": ("Deep Search", "深度搜索 · 跨来源检索，核对证据与出处"),
     "local.pdf": ("PyMuPDF · Text Search", "定位论文原文与页码"),
     "local.table": ("PyMuPDF · Table Extraction", "提取 PDF 表格与列名"),
     "local.stat": ("Descriptive Statistics", "统计实验数据的均值与范围"),
@@ -78,6 +80,8 @@ def matches(entry, term, *, extended=False):
     original = CATALOG.get(entry.id)
     if original:
         fields.extend((original.name, original.description))
+        if entry.id == "deep_search":
+            fields.append("深度模式")
     elif entry.id in DOMAIN_NAMES:
         fields.append(DOMAIN_NAMES[entry.id])
     if extended:

@@ -20,7 +20,7 @@ New installations use a dedicated LumiLeaf data directory and keyring service. I
 
 1. Download the macOS Apple Silicon or Windows x64 ZIP from the [latest release](https://github.com/qihanlin200/LumiLeaf/releases/latest). On macOS, unzip and open `LumiLeaf.app`. On Windows, unzip and run `LumiLeaf/LumiLeaf.exe`.
 2. Import a PDF, or paste an arXiv abstract page or direct PDF link.
-3. In **Settings → Model Settings**, enter an OpenAI Chat Completions compatible API URL, model name, and key.
+3. In **Settings → Model Settings → Add model**, choose a provider or enter an OpenAI Chat Completions compatible base URL. Enter the API key and model ID. You can **Test connection** before saving. Choose **Use existing** to reuse a connection for another model.
 4. Select **Quick/Deep → Read** to generate a report. Ask about selected PDF text or type a question in the right pane.
 5. Keep your own understanding in **Notes**. Open the **Research workspace** when you want to investigate a topic across sources.
 
@@ -41,6 +41,8 @@ For follow-up questions, LumiLeaf retrieves passages from the PDF and combines t
 [![LumiLeaf research agent architecture from routing and skill selection to evidence review and delivery](docs/research_agent/research-agent-architecture-en.png)](docs/research_agent/research-agent-architecture-en.svg)
 
 The main agent can answer directly, look up a fact, or choose among the enabled methods in a library of 16 skills for multi-step research. Independent tasks can run in parallel. Downstream tasks inherit findings and citations. The app checks permissions and remaining budgets before each call.
+
+Type `@` in the main conversation to select capabilities for the current question. **Research Mode** can start automatically based on intent or explicitly through `@Research Mode` or `@研究模式`. **Deep Search** enables external retrieval for one question through `@Deep Search`, `@深度搜索` or `@深度模式`. Combine both with other skills. Choose **Manage** in the list to adjust global, project or next-turn availability.
 
 The library includes 14 built-in tools, six outbound [MCP services](docs/research_agent/MCP.md) and the local LumiLeaf MCP Server. With deep search enabled, the Bright Data SERP API finds web pages. The optional Bright Data MCP service reads up to three results per search. A public URL in the question can skip search. If retrieval fails, snippets remain labeled as snippets.
 
@@ -74,6 +76,18 @@ Ask about a PDF selection or type a question in the right pane and continue the 
 
 Each paper can have multiple independent conversations. Revisit earlier questions through History or add a useful exchange to your notes.
 
+### Choose a research engine
+
+Choose LumiLeaf or Codex at the bottom of the main composer or in **System Settings → Connectors → Research engine**. LumiLeaf is the default. Use **Manage engines → Select executable** if automatic discovery misses your Codex CLI installation. New questions use the selected engine. Resumed tasks retain their original engine. Paper reading, catalog queries and mind maps keep their existing workflows.
+
+Click the model name to search by provider, connection name or model. The main chat, paper follow-ups and model settings group models by provider. Each API connection keeps its own credentials. If a model ID appears more than once within a group, the connection name identifies each option.
+
+Use the slider at the bottom of the model menu to adjust reasoning effort. Auto lets LumiLeaf and the model choose the effort. Manual levels are remembered per model profile until you exit the app. Supported DeepSeek models map both Medium and High to `high`. Other models use Auto.
+
+Select the model in the research workspace, for example `deepseek-flash`. Codex uses the model endpoint and credentials configured in LumiLeaf. The provider must support streaming Responses and function calls for Codex, plus Chat Completions for LumiLeaf review and layout. Each model request counts toward the research budget and may incur charges. Engine failures are reported without silently switching providers.
+
+Each turn runs in an isolated, temporary Codex session. The selected model receives the question, conversation context, requested skills, authorized document titles and retrieved evidence. Research tools can search authorized sources, read specific PDF pages and perform approved public queries when deep search is enabled. LumiLeaf checks citations and independently reviews evidence-based drafts before publication. No skill installation, MCP pairing or change to your personal Codex configuration is required.
+
 ### Connect Codex skills
 
 Open **System Settings → Connectors**, choose a local skills directory (default `~/.codex/skills`), then select **Connect → Manage skills**. LumiLeaf reads `<name>/SKILL.md` in that directory and its `.system` subdirectory. Search for Codex in the capability library and enable only skills you trust.
@@ -81,7 +95,7 @@ Open **System Settings → Connectors**, choose a local skills directory (defaul
 - **Reading** lets you select a skill per paper for quick, full and segmented reading and follow-up questions.
 - **Research** matches enabled skills to the question. Type `@` in the main chat to search available skills by name, purpose, or ID. Click a result or press Enter to select it, then type and send your question. You can also use `$skill-name` for an enabled Codex skill. Project and session restrictions still apply.
 
-Skill descriptions, instructions and relevant reference text may be sent to the configured model. The connector does not run scripts or connect to Codex accounts or plugin services. Disconnecting clears the skill permissions in LumiLeaf and leaves the original files intact.
+Skill descriptions, instructions and relevant reference text may be sent to the configured model. The skill directory reader runs no scripts. Disconnecting clears the skill permissions in LumiLeaf and leaves the original files and research engine selection intact.
 
 ### Use LumiLeaf in other agents
 

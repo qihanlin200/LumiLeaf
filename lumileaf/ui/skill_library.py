@@ -65,6 +65,9 @@ class SkillLibrary(CapabilityPage, QWidget):
 
         heading = QHBoxLayout()
         heading.setSpacing(10)
+        self.back_to_chat = self._button("‹  返回对话", self.return_to_chat)
+        self.back_to_chat.hide()
+        heading.addWidget(self.back_to_chat)
         title = QLabel("能力库"); title.setObjectName("SkillLibraryTitle")
         separator = QLabel("|"); separator.setObjectName("SkillLibrarySeparator")
         subtitle = QLabel("论文阅读与研究")
@@ -158,6 +161,14 @@ class SkillLibrary(CapabilityPage, QWidget):
         for field in (self.description, self.when, self.workflow, *self.stage_edits.values()):
             field.textChanged.connect(self._mark_dirty)
         self.reload()
+
+    def return_to_chat(self):
+        self.host.toggle_research()
+        workspace = self.host.research_workspace
+        if self.host.workspace_stack.currentWidget() is workspace:
+            self.back_to_chat.hide()
+            workspace.composer.setFocus()
+            workspace.skill_picker.refresh()
 
     def _button(self, label, callback, *, primary=False):
         button = QPushButton(label)

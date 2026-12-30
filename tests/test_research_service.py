@@ -19,6 +19,33 @@ class ResearchServiceTests(unittest.TestCase):
     def prepare(self, **kwargs):
         return prepare_run(self.space, self.sources, "question", self.config, **kwargs)
 
+    def test_turn_modes_are_checked_and_kept_out_of_skill_prompts(self):
+        modes = ["research_mode", "deep_search"]
+        old = self.prepare(requested_skills=modes + ["game"], mention_text="@Research Mode @Deep Search @Game Studies question")
+        self.assertTrue(old["force_research"] and old["web_search"] and old["paper_search"])
+        self.assertEqual(old["requested_skills"], ["game"])
+        self.assertEqual(old["scope"]["requested_modes"], modes)
+        retry = self.prepare(old=old)
+        self.assertEqual(retry["requested_modes"], modes)
+        self.assertTrue(retry["paper_search"] and retry["web_search"])
+        self.assertEqual(retry["mention_text"], old["mention_text"])
+        with self.assertRaisesRegex(ValueError, "停用"):
+            self.prepare(old=old, policy={"skills": ["game"]})
+        with self.assertRaisesRegex(ValueError, "没有可用"):
+            self.prepare(requested_skills=["deep_search"], policy={"tools": ["library"]})
+
+    def test_legacy_switches_do_not_override_new_capability_restrictions(self):
+        old = self.prepare(force_research=True, web_search=True, policy=dict(skills=["game"]))
+        policy = dict(skills=["research_mode", "deep_search", "game"])
+        resumed = self.prepare(old=old, web_search=True, policy=policy, capability_version="updated")
+        self.assertTrue(resumed["force_research"] and resumed["web_search"])
+        self.assertFalse(resumed["paper_search"])
+        self.assertEqual(old["policy"]["skills"], ["game"])
+        with self.assertRaisesRegex(ValueError, "研究模式已停用"):
+            self.prepare(old=old, policy=dict(skills=["game"]), capability_version="updated")
+        with self.assertRaisesRegex(ValueError, "深度搜索已停用"):
+            self.prepare(old=old, web_search=True, policy=dict(skills=["research_mode"]), capability_version="updated")
+
     def test_resume_reuses_only_matching_content_and_configuration(self):
         old = self.prepare()
         old["evidence"] = [{"id": "source", "text": "original", "line": 1}]

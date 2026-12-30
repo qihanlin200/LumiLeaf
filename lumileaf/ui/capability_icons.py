@@ -129,7 +129,7 @@ def catalog_artwork(entry):
              "settings": "#e0b95f", "library": "#bf9be3", "matrix": "#89b8ff",
              "flow": "#74d2a9", "branch": "#b3a7f7", "building": "#e0b95f",
              "code-monitor": "#89b8ff", "gamepad": "#c4a7f7",
-             "medical": "#74d2a9"}.get(entry.icon, "#66ddda")
+             "medical": "#74d2a9", "globe": "#89b8ff"}.get(entry.icon, "#66ddda")
     pixmap = menu_symbol_icon(entry.icon, color=color, size=44).pixmap(44, 44)
     pixmap.setDevicePixelRatio(2)
     return pixmap, theme_color(color)

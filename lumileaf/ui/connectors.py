@@ -1,14 +1,91 @@
-"""Local skill sources in System Settings."""
+"""Research execution, external access and local skill sources in System Settings."""
 from pathlib import Path
 
 from PySide6.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout
 
 from lumileaf.research_agent import capabilities, codex_skills
-from .agent_connectors import AgentPanel
+from lumileaf.services import research_engines as engines
+from .agent_connectors import AgentPanel, connector_row
 from .external_access import text_label as caption
 
 
+class EnginePanel:
+    def __init__(self, window, layout):
+        self.window = window
+        self.root = window.library.root
+        layout.addWidget(caption("研究执行引擎", "SettingsCardTitle"))
+        self.rows = QVBoxLayout()
+        layout.addLayout(self.rows)
+        self.note = caption("")
+        layout.addWidget(self.note)
+
+    def refresh(self):
+        if self.rows.count():
+            old = self.rows.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        frame = QFrame()
+        frame.setObjectName("ConnectorGroup")
+        self.rows.addWidget(frame)
+        group = QVBoxLayout(frame)
+        group.setContentsMargins(18, 0, 18, 0)
+        group.setSpacing(0)
+        self.note.setText("新提问沿用研究空间所选模型，续跑保留原引擎。Codex 需要支持 Responses API 的模型，如 DeepSeek Flash。")
+        try:
+            self.selected, self.path = engines.load(self.root)
+        except (ValueError, OSError) as exc:
+            self.selected, self.path = "", ""
+            self.note.setText(f"引擎设置不可用，请重新选择。{exc}")
+        binary = engines.executable(self.path)
+        for key, name in engines.NAMES.items():
+            current = self.selected == key
+            missing = key == "codex" and not binary
+            detail = ("由内置工作流规划、检索、写作和审查。" if key == "native" else
+                      "请选择本机的 Codex CLI 可执行文件。" if missing else
+                      "由本机 Codex 规划、调用已授权的工具并起草回答，LumiLeaf 核查研究报告。")
+            state = ("未找到程序" if missing else "使用中" if current else
+                     "内置" if key == "native" else "已找到程序")
+            row = connector_row(group, key, name, detail, state, current and not missing, missing)
+            if key == "codex":
+                browse = QPushButton("选择程序")
+                browse.setAccessibleName("选择 Codex 程序")
+                browse.setToolTip(binary or self.path or "选择可信任的 Codex CLI 程序")
+                browse.clicked.connect(self.choose)
+                row.addWidget(browse)
+                if self.path:
+                    auto = QPushButton("自动查找")
+                    auto.clicked.connect(lambda: self.change(self.selected or "native", ""))
+                    row.addWidget(auto)
+            if not current:
+                switch = QPushButton("切换引擎")
+                switch.setObjectName("ConnectorAction")
+                switch.setAccessibleName("切换到 " + name)
+                switch.setEnabled(not missing)
+                switch.clicked.connect(lambda checked=False, k=key: self.change(k, self.path))
+                row.addWidget(switch)
+
+    def choose(self):
+        path, _ = QFileDialog.getOpenFileName(self.window, "选择可信任的 Codex CLI 程序",
+                                              engines.executable(self.path) or str(Path.home()))
+        if path:
+            if not engines.executable(path):
+                self.note.setText("请选择可执行的 codex、codex.exe 或 codex.cmd 文件。")
+                return
+            self.change(self.selected or "native", path)
+
+    def change(self, engine, path):
+        try:
+            engines.save(self.root, engine, path)
+        except (ValueError, OSError) as exc:
+            self.note.setText(f"未能保存执行引擎。{exc}")
+            return
+        self.refresh()
+        if self.window.research_workspace is not None:
+            self.window.research_workspace.refresh_engine()
+
+
 def build_connectors(window, layout):
+    engine_panel = EnginePanel(window, layout)
     agents = AgentPanel(window, layout)
     layout.addWidget(caption("安装技能不会自动授权。未配对的命令行调用每次都需要确认。"))
     root = window.library.root
@@ -58,6 +135,7 @@ def build_connectors(window, layout):
             note.setText("将读取此目录及 .system 下各技能文件夹中的 SKILL.md。")
 
     def update_page():
+        engine_panel.refresh()
         agents.refresh()
         try:
             data = capabilities.load_profiles(root)

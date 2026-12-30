@@ -300,6 +300,13 @@ def draw_symbol(painter, symbol, color, *, active=False):
         painter.drawLine(10, 3, 16, 3)
         painter.drawRoundedRect(QRectF(7, 6, 12, 17), 2, 2)
         painter.drawLine(11, 10, 11, 19); painter.drawLine(15, 10, 15, 19)
+    elif symbol == 'globe':
+        painter.drawEllipse(QRectF(2, 2, 22, 22))
+        painter.drawEllipse(QRectF(8, 2, 10, 22))
+        painter.drawLine(2, 13, 24, 13)
+    elif symbol == 'compass':
+        painter.drawEllipse(QRectF(2, 2, 22, 22))
+        painter.drawPolygon([QPointF(18, 8), QPointF(15, 15), QPointF(8, 18), QPointF(11, 11)])
     elif symbol == 'search':
         painter.drawEllipse(QRectF(4, 4, 14, 14))
         painter.drawLine(16, 16, 22, 22)

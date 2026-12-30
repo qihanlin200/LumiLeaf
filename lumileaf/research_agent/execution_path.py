@@ -100,7 +100,7 @@ def execution_path(run):
         required = {p for i, parents in enumerate(graph) if i not in delegated for p in parents}
         return [f"task-{i+1}" for i in range(len(tasks)) if i not in required | delegated]
 
-    if not reviews and tasks:
+    if not reviews and tasks and state.get("engine") != "codex":
         main("check-1", "汇合评估", "评", current if step == "check-1" else pending)
         rows[-1][0]["depends_on"] = [f"task-{n}" for n in sorted(dispatched)] or review_inputs()
     known_tasks = set()

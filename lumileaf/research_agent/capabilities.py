@@ -71,6 +71,8 @@ class CodexEntry(Entry):
 
 
 LIVE_TOOLS = TOOLS | LOCAL_TOOLS
+# These capabilities select execution paths. Never offer them as model-selected prompts.
+TURN_MODES = ("research_mode", "deep_search")
 METHOD_SCENARIOS = {}
 UPSTREAM = {
     "method.review": "literature-review",
@@ -98,6 +100,8 @@ def _method(key, icon, enabled, deps=""):
 
 
 BUILTINS = (
+    _method("research_mode", "compass", True, "library local.pdf"),
+    _method("deep_search", "globe", True, "crossref web mcp.arx mcp.oa mcp.brightdata"),
     Entry("literature_compare", "method", "多论文比较", "LumiLeaf", "copy", True,
           "按相同维度比较多篇文章。",
           "确认比较对象|逐篇提取证据|列出分歧和适用条件", deps="local.pdf local.table"),
@@ -532,7 +536,8 @@ def runtime_settings(data, project, turn=None):
     http = {k: a for k, a in catalog.items() if k in active and a.operation is not None}
     skills.update(active - LIVE_TOOLS - http.keys())
     skills.difference_update(set(settings) - active)
-    methods = {k: a for k, a in catalog.items() if a.category == "method" and k in skills and not a.system}
+    methods = {k: a for k, a in catalog.items()
+               if a.category == "method" and k in skills and not a.system and k not in TURN_MODES}
     return dict(skills=sorted(skills), tools=sorted((active & LIVE_TOOLS) | ({"openapi"} if http else set())),
                 get_tools=http,
                 preferred=sorted(k for k in active if settings[k]["preferred"]),

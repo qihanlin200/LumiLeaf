@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 
 from lumileaf.research_agent import codex_skills, domain_registry, openapi_client, openapi_tools
 from lumileaf.research_agent.capabilities import (
-    CodexEntry, MCP_SERVER, UPSTREAM, document_steps, domain_entry, effective, entries, layers, load_profiles, save_profiles,
+    CodexEntry, MCP_SERVER, TURN_MODES, UPSTREAM, document_steps, domain_entry, effective, entries, layers, load_profiles, save_profiles,
 )
 from lumileaf.research_agent.policy import MCP, read_policy, resolve
 from lumileaf.research_agent.mcp_client import MCPError
@@ -473,7 +473,7 @@ class CapabilityPage:
             if a.id in self.mcp_pending:
                 msg = auth_hint if auth else "正在读取公开样例…"
             hint = ("验证和测试会读取 W3C 标准页面。验证、测试和实际抓取均可能消耗账号额度。"
-                    if a.id == "mcp.brightdata" else "开启深度搜索后按需使用。测试调用会发送公开样例，可能消耗服务额度。")
+                    if a.id == "mcp.brightdata" else "在问题中指定 @Deep Search 后按需使用。测试调用会发送公开样例，可能消耗服务额度。")
             body.addWidget(label(msg or hint,
                                  "color:#b5cde1;", wrap=True))
         elif a.id == "local.quarto":
@@ -483,7 +483,7 @@ class CapabilityPage:
                                  "未找到 Quarto，预览和导出将使用内置排版。可安装 Quarto 或设置 LUMILEAF_QUARTO。",
                                  wrap=True))
         elif a.address:
-            body.addWidget(label("本项还需在研究输入区开启深度搜索。", "color:#a6b8ce;", wrap=True))
+            body.addWidget(label("在主对话中输入 @Deep Search（深度搜索）可指定本轮使用外部检索。", "color:#a6b8ce;", wrap=True))
         controls = QWidget()
         buttons = QHBoxLayout(controls)
         buttons.setContentsMargins(16, 12, 16, 14)
@@ -573,9 +573,11 @@ class CapabilityPage:
         line = QHBoxLayout()
         line.addWidget(skill_heading("调用方式" if a.skill else "调用权限"))
         line.addStretch()
-        if a.system and self.current_data["category"] != "task":
-            line.addWidget(label("自动调用"))
+        if a.id in TURN_MODES or (a.system and self.current_data["category"] != "task"):
+            line.addWidget(label({"research_mode": "意图识别或 @Research Mode", "deep_search": "仅 @Deep Search"}.get(a.id, "自动调用")))
             body.addLayout(line)
+            if self.scope and a.id in self.scopes()[-1]:
+                body.addWidget(action("恢复继承", lambda: self.change(a, inherit=True)))
             return None
         key = "preferred" if a.skill else "ask"
         choices = ["自动选择", "优先使用"] if a.skill else ["自动调用", "每次确认" if a.preview else "每轮确认"]
@@ -890,6 +892,12 @@ class CapabilityPage:
                 result["error"] = "未能生成条形图，请检查 Visual Explainer 组件。"
         if result.get("diagram") or result.get("chart_png"):
             from .tool_output import render_image
+            from .webengine import webengine_available
+
+            if result.get("diagram") and not webengine_available():
+                result["error"] = "当前环境无法启动内置浏览器，Mermaid 仅显示源文。"
+                self.finish_test(origin, a, result)
+                return
 
             def rendered(image):
                 if image is None or image.width() < 20 or image.height() < 20:

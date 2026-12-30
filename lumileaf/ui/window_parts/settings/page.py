@@ -1,16 +1,13 @@
-from lumileaf.ui.window_parts.jobs import Job
-from lumileaf.ui.settings import open_settings, build_model_settings
+from lumileaf.ui.settings import open_settings
+from lumileaf.ui.model_controls import fill_model_combo, model_groups
 from lumileaf.services.profiles import active_profile
 
 
 class SettingsPageMixin:
     def refresh_models(self):
         if self.model_selector is not None:
-            self.model_selector.blockSignals(True); self.model_selector.clear()
-            for profile in self.profile_config["profiles"]:
-                self.model_selector.addItem(profile["name"] + (" · " + profile["model"] if profile["model"] else ""), profile["id"])
-            self.model_selector.setCurrentIndex(self.model_selector.findData(self.profile_config["active_id"]))
-            self.model_selector.blockSignals(False)
+            fill_model_combo(self.model_selector, model_groups(self.profile_config), self.profile_config["active_id"])
+            self.model_selector.setPlaceholderText("请配置模型")
         if self.research_workspace is not None:
             self.research_workspace.refresh_models()
 
@@ -26,6 +23,3 @@ class SettingsPageMixin:
 
     def settings(self):
         return open_settings(self)
-
-    def build_model_settings(self, panel, form):
-        return build_model_settings(self, panel, form, Job)

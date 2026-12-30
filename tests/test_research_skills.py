@@ -20,6 +20,38 @@ from lumileaf.ui.research import ResearchWorkspace
 
 
 class ResearchSkillTests(unittest.TestCase):
+    def test_deep_search_uses_authorized_channel_and_clean_query(self):
+        from unittest.mock import Mock
+        config = {"model": "test"}
+        for question, expect in (("寻找 Alpha 的实验结果", True), ("只看本地 Alpha", False)):
+            run = prepare_run({"id": "project"}, [], question, config, requested_skills=["deep_search"],
+                              policy={"tools": ["library", "crossref"]}, mention_text="@Deep Search " + question)
+            self.assertTrue(run["academic"])
+            self.assertFalse(run["web_search"] or run["force_research"])
+            academic = Mock(return_value=[])
+
+            def model(config, key, messages, **options):
+                if "仅定位用户" in messages[0]["content"]:
+                    return '{"source":"library"}'
+                return "没有找到足够依据"
+
+            execute(run, [], config, "", "dark", RunLimit(), lambda *_: None, model=model, academic=academic)
+            if expect:
+                academic.assert_called_once_with(question)
+            else:
+                academic.assert_not_called()
+
+    def test_research_can_be_disabled_for_automatic_intents(self):
+        sources = [dict(id="paper", title="Study", kind="text", text="Alpha")]
+        for enabled in (True, False):
+            run = prepare_run({"id": "space"}, sources, "综合结论", {}, capability_version="snapshot",
+                              policy={"skills": ["research_mode"] if enabled else []})
+            state = {"tasks": []}
+            intent_node(None, run=run, state=state, publish=lambda *_: None, emit=lambda *_: None,
+                        call=lambda *_: '{"intent":"research","mode":"research","source":"library"}', sources=sources)
+            self.assertEqual(state["mode"], "research" if enabled else "lookup")
+            self.assertEqual(bool(state["presentation_skill"]), enabled)
+
     def classify(self, question, decision, sources=(), *, academic=False, history=""):
         state = {"phase": "规划", "tasks": []}
         events = []

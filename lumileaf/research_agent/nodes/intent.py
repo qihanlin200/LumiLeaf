@@ -117,7 +117,8 @@ def intent_node(_, *, run, state, publish, emit, call, sources, capabilities=Non
         return {"route": "skill"}
     forced = run.get("force_research", False)
     explicit = run.get("requested_skills", [])
-    if not explicit and not forced and is_catalog_question(run["question"]):
+    deep = "deep_search" in run.get("requested_modes", ())
+    if not explicit and not forced and not deep and is_catalog_question(run["question"]):
         state.update(intent="ordinary", mode="catalog", source="library", documents=[],
                      presentation_skill="")
         emit("trace", f"读取知识库目录 · 当前课题共 {len(sources)} 份资料")
@@ -138,6 +139,9 @@ def intent_node(_, *, run, state, publish, emit, call, sources, capabilities=Non
     if forced:
         emit("trace", "研究模式 · 已按用户选择直接进入研究")
         decision = dict(action="research", subject=run["question"])
+    elif deep:
+        emit("trace", "深度搜索 · 核对本轮检索范围")
+        decision = dict(action="lookup", subject=run["question"])
     elif local_only or requested:
         emit("trace", "核对资料范围" if explicit else
              "指定 Codex 技能 · 核对资料范围" if requested else "限定本地资料 · 直接核对范围")
@@ -296,7 +300,9 @@ def intent_node(_, *, run, state, publish, emit, call, sources, capabilities=Non
         "知识库的文章", "知识库的论文", "知识库文章", "知识库资料"))
     # Allow discussing the library or a prior lookup without re-running it.
     conversational = mode == "chat" and source == "model" and "subject" in state
-    if local_only or (offline and not conversational) or (mentions_library and not (
+    if deep and source in ("model", "library"):
+        source = "mixed"
+    if local_only or (offline and not conversational) or (mentions_library and not deep and not (
             conversational and run.get("conversation"))):
         source = "library"
     documents = decision.get("documents")
@@ -373,6 +379,9 @@ def intent_node(_, *, run, state, publish, emit, call, sources, capabilities=Non
         mode = "lookup"
     if allowed is not None and skill not in allowed:
         skill = ""
+    if mode == "research" and run.get("research_disabled"):
+        mode = "lookup"
+        emit("trace", "研究模式已停用 · 仅执行资料查找")
     state.update(intent="research" if mode == "research" else "ordinary",
                  mode=mode if mode in ("lookup", "research") else "chat",
                  source=source, documents=selected,
