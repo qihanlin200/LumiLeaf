@@ -449,8 +449,7 @@ QPushButton#ResearchEvidencePoint:hover, QPushButton#ResearchEvidencePoint:focus
 QWidget#ResearchOverview { background: #101824; border: 1px solid #263345; border-radius: 10px; }
 QWidget#ResearchOverview:hover { border-color: #66ddda; }
 QLabel#ResearchTaskTitle { font-size: 16px; font-weight: 650; color: #eaf4ff; }
-QTextEdit#ResearchComposer QComboBox { padding: 0; min-height: 18px; border: none; background: transparent; }
-QTextEdit#ResearchComposer QWidget#ComposerFooter { background: transparent; }
+QFrame#ResearchComposer QComboBox { padding: 0; min-height: 18px; border: none; background: transparent; }
 QPushButton#ResearchSend { padding: 0; min-height: 18px; border: none; border-radius: 10px;
     background: #66ddda; color: #101824; font-size: 21px; font-weight: bold; }
 QPushButton#ResearchSend:hover { background: #88edea; }
@@ -507,8 +506,9 @@ QLabel#ResearchEvidenceTitle { font-size: 15px; font-weight: bold; }
 QLabel#ResearchEvidenceMeta { color: #a6b8ce; }
 QLabel#ResearchEvidenceLink { color: #66ddda; }
 QTextBrowser#ResearchConversation { border: 0; background: transparent; }
-QTextEdit#ResearchComposer { background: #162130; border: 1px solid #3c7180; border-radius: 11px; padding: 8px; }
-QTextEdit#ResearchComposer:focus { border-color: #66ddda; }
+QFrame#ResearchComposer { background: #162130; border: 1px solid #3c7180; border-radius: 11px; }
+QFrame#ResearchComposer:focus { border-color: #66ddda; }
+QFrame#ResearchComposer QTextEdit { background: transparent; border: 0; padding: 0; }
 QLabel#PanelTitle { color: #e0eaf6; font-weight: 600; }
 QLabel#ReportSectionTitle { color: #66ddda; font-size: 15px; font-weight: bold; padding-bottom: 4px; }
 QLabel#AccentLabel { color: #66ddda; font-size: 11px; }

@@ -35,6 +35,79 @@ class ComposerTests(WindowTestCase):
         items = self.w.skill_picker.list
         return [items.item(i).text() for i in range(items.count())]
 
+    def test_input_grows_upward_and_scrollbar_stays_above_send(self):
+        editor, send = self.editor, self.w.send
+        bar = editor.verticalScrollBar()
+        QTest.qWait(20)
+        initial = editor.height()
+        send_pos = send.mapTo(self.w, QPoint())
+        heights = []
+        for row in range(1, 6):
+            editor.insertPlainText(("\n" if row > 1 else "") + f"第{row}行")
+            QTest.qWait(20)
+            heights.append(editor.height())
+            self.assertEqual(send.mapTo(self.w, QPoint()), send_pos)
+            self.assertEqual(bar.isVisible(), row > 4)
+            self.assertTrue(editor.viewport().rect().contains(editor.cursorRect()))
+        self.assertEqual(heights[:2], [initial, initial])
+        self.assertLess(heights[1], heights[2])
+        self.assertLess(heights[2], heights[3])
+        self.assertEqual(heights[3], heights[4])
+        self.assertLess(bar.mapTo(self.w, bar.rect().bottomRight()).y(), send_pos.y())
+        self.assertIs(self.w.childAt(send.mapTo(self.w, QPoint(send.width()-2, send.height()//2))), send)
+
+        editor.setPlainText("\n".join(f"第{i}行" for i in range(20)))
+        QTest.qWait(20)
+        self.assertEqual(editor.height(), heights[3])
+        bar.setValue(0)
+        top = QPoint(bar.width()//2, 8)
+        bottom = QPoint(top.x(), bar.height()-2)
+        QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=top)
+        QTest.mouseMove(bar, bottom)
+        self.assertEqual(bar.value(), bar.maximum())
+        QTest.mouseMove(bar, top)
+        QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=top)
+        self.assertEqual(bar.value(), 0)
+        editor.clear()
+        QTest.qWait(20)
+        self.assertEqual(editor.height(), initial)
+        self.assertFalse(bar.isVisible())
+
+    def test_wrapped_text_refits_after_resize_and_send(self):
+        editor = self.editor
+        editor.setStyleSheet("QTextEdit { font-size: 16px; }")
+        QTest.qWait(20)
+        initial = editor.height()
+        editor.setPlainText("第一行\n第二行")
+        QTest.qWait(20)
+        self.assertEqual(editor.height(), initial)
+        per_line = editor.viewport().width() // editor.fontMetrics().horizontalAdvance("文")
+        editor.setPlainText("文" * (per_line * 5 // 2))
+        QTest.qWait(20)
+        self.assertGreater(editor.height(), initial)
+        self.assertFalse(editor.verticalScrollBar().isVisible())
+        self.window.resize(self.window.width() + editor.width(), self.window.height())
+        QTest.qWait(20)
+        self.assertEqual(editor.height(), initial)
+        editor.setPlainText("论文" * (per_line * 8))
+        QTest.qWait(20)
+        self.assertGreater(editor.height(), initial)
+        self.assertTrue(editor.verticalScrollBar().isVisible())
+        with patch.object(self.window.pool, "start"):
+            self.w.send.click()
+        QTest.qWait(20)
+        self.assertFalse(editor.toPlainText())
+        self.assertEqual(editor.height(), initial)
+        self.assertFalse(editor.verticalScrollBar().isVisible())
+        self.w.on_event("done", ("已停止", ""))
+
+    def test_skill_picker_tracks_top_of_growing_input(self):
+        self.editor.insertPlainText("第一行\n第二行\n第三行\n@")
+        QTest.qWait(30)
+        picker = self.w.skill_picker
+        self.assertTrue(picker.isVisible())
+        self.assertLess(picker.geometry().bottom(), self.w.composer_panel.mapTo(self.w, QPoint()).y())
+
     def test_bilingual_modes_share_the_picker_and_dispatch_together(self):
         w = self.w
         self.assertFalse(w.send.isEnabled())

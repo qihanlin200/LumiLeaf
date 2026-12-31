@@ -139,6 +139,9 @@ class SkillMentions(QFrame):
         self.list.itemEntered.connect(self.list.setCurrentItem)
         box.addWidget(self.list)
         editor.installEventFilter(self)
+        # The panel moves upward as the editor grows, after the editor's resize event.
+        self.composer_panel = editor.parentWidget()
+        self.composer_panel.installEventFilter(self)
         editor.textChanged.connect(self.refresh)
         editor.cursorPositionChanged.connect(self.cursor_moved)
         editor.verticalScrollBar().valueChanged.connect(self.reposition)
@@ -251,7 +254,7 @@ class SkillMentions(QFrame):
         height = min(height, max(above, below))
         width = min(max(384, self.fontMetrics().horizontalAdvance("汉")*23), host.width()-12)
         x = max(6, min(point.x(), host.width()-width-6))
-        top = self.editor.mapTo(host, self.editor.rect().topLeft()).y()
+        top = self.composer_panel.mapTo(host, self.composer_panel.rect().topLeft()).y()
         if top >= height+12:
             y = top-height-8
         else:
@@ -305,7 +308,7 @@ class SkillMentions(QFrame):
             return True
         if not self.isVisible():
             return False
-        if kind == QEvent.Type.Resize:
+        if kind in (QEvent.Type.Resize, QEvent.Type.Move):
             self.reposition()
         if obj is not self.editor or kind != QEvent.Type.KeyPress or self._composing:
             return False

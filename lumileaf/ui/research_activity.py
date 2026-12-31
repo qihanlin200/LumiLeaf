@@ -165,10 +165,6 @@ class WorkflowPanel(QWidget):
         info.addWidget(duration)
         self.summary.addLayout(info)
         layout.addWidget(divider())
-        self.legend = label("实线 执行　点线 输入　回箭头 重做", "ResearchOverviewMuted")
-        self.legend.setContentsMargins(12, 4, 0, 2)
-        self.legend.setToolTip("悬停或选中节点查看跨层输入，虚线表示尚未执行的步骤。")
-        layout.addWidget(self.legend)
         self.view = ExecutionPathView()
         layout.addWidget(self.view, 1)
         self.navigation = BranchNavigation(self.view)
@@ -194,7 +190,6 @@ class WorkflowPanel(QWidget):
         nodes = [n for layer in self.view.graph.layers for n in layer]
         complete = sum(n["status"] in ("已完成", "已复用", "无新增") for n in nodes)
         self.count.setText(f"已完成 {complete} / {len(nodes)} 个节点" if nodes else "")
-        self.legend.setVisible(bool(nodes))
         self.view.setVisible(bool(nodes))
         self.empty.setVisible(not nodes)
         self.empty.setText("正在生成研究计划…" if run.get("status") == "运行中" else

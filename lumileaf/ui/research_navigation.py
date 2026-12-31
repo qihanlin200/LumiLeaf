@@ -315,7 +315,7 @@ class TurnNavigation(QWidget):
         for i in range(start, min(len(self.runs), start + self.height()//self.STEP + 1)):
             y = i*self.STEP - self.offset + self.STEP//2
             distance = abs(self.hovered-i) if self.hovered >= 0 else 99
-            length = max(self.lengths.get(i, 7), 14 if i == self.current else 7)
+            length = self.lengths.get(i, 7)
             edge = min(y if self.offset else 40, self.height()-y if self.offset < self.maximum() else 40)
             p.setOpacity(1 if i == self.current or distance == 0 else min(.8, max(.3, edge/32)))
             p.setBrush(accent if i == self.current else bright if distance == 0 else near if distance < 3 else base)

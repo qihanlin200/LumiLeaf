@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import unittest
 
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
 from lumileaf.ui.research_evidence import EvidenceMatrix
@@ -94,6 +95,77 @@ class EvidenceMatrixUITests(unittest.TestCase):
         self.assertEqual(academic.objectName(), "ResearchEvidenceWeb")
         self.assertIn("该子任务暂无可展示的引用。",
                       [label.text() for label in self.matrix.subtask_rows[2]["cards"]])
+
+    def test_long_subtask_loads_on_scroll_and_keeps_the_last_link(self):
+        matrix = self.matrix
+        groups = sample_groups()
+        entries = [(f"E{i} · 来源", "摘要" * 60, "原文", f"research-content:0-{i}", "web")
+                   for i in range(60, 0, -1)]
+        groups[0]["subtasks"][0]["entries"] = entries
+        matrix.set_groups(groups)
+        QTest.qWait(80)
+        first = matrix.subtask_rows[0]
+        self.assertGreater(len(first["cards"]), 0)
+        self.assertLess(len(first["cards"]), len(entries))
+        self.assertEqual(len(matrix.subtask_rows), 1)
+        self.assertIn("60 条引用", [x.text() for x in first["header"].findChildren(QLabel)])
+
+        bar = matrix.verticalScrollBar()
+        for _ in range(20):
+            bar.setValue(bar.maximum())
+            QTest.qWait(35)
+            if len(matrix.subtask_rows) == 2 and len(matrix.subtask_rows[1]["cards"]) == 2:
+                break
+        self.assertEqual([c.accessibleName() for c in first["cards"]], [e[0] for e in entries])
+        self.assertEqual(len(matrix.subtask_rows[1]["cards"]), 2)
+        opened = []
+        matrix.anchorClicked.connect(lambda url: opened.append(url.toString()))
+        first["cards"][-1].click()
+        self.assertEqual(opened, ["research-content:0-1"])
+
+    def test_fold_partial_task_then_switch_data_with_pending_scroll(self):
+        matrix = self.matrix
+        groups = sample_groups()
+        groups[0]["subtasks"][0]["entries"] *= 100
+        matrix.set_groups(groups)
+        QTest.qWait(80)
+        first = matrix.subtask_rows[0]
+        count = len(first["cards"])
+        first["header"].click()
+        QTest.qWait(80)
+        self.assertEqual(len(first["cards"]), count)
+        self.assertTrue(matrix.subtask_rows[1]["cards"][0].isVisible())
+        first["header"].click()
+        matrix.resize(600, 600)
+        QTest.qWait(60)
+        self.assertEqual(first["cards"][0].width(), first["cards_widget"].width())
+        bar = matrix.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        matrix.set_groups([])
+        QTest.qWait(50)
+        self.assertFalse(matrix.group_rows)
+        self.assertFalse(matrix.subtask_rows)
+        self.assertEqual(bar.maximum(), 0)
+
+    def test_many_runs_and_collapsed_reviews_are_loaded_on_demand(self):
+        matrix = self.matrix
+        groups = [{"key": str(i), "title": f"任务 {i}", "subtasks": [],
+                   "review": [("验收条件", "引用详情")]} for i in range(100)]
+        matrix.set_groups(groups)
+        QTest.qWait(80)
+        initial = len(matrix.group_rows)
+        self.assertLess(initial, len(groups))
+        review = matrix.group_rows[0]["review"]
+        self.assertEqual(review.items.count(), 0)
+        review.toggle.click()
+        review.toggle.click()
+        review.toggle.click()
+        self.assertEqual(review.items.count(), 1)
+        bar = matrix.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        QTest.qWait(80)
+        self.assertGreater(len(matrix.group_rows), initial)
+        self.assertIs(matrix.group_rows[0]["review"], review)
 
 
 if __name__ == "__main__":

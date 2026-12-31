@@ -53,7 +53,7 @@ from lumileaf.services.research_pdf import PDFDownloadBlocked, download_citation
 from lumileaf.ui.research_report import ReportPage, ResearchReportBrowser, report_note
 from lumileaf.ui.research_pickers import ChatPicker, EFFORTS, engine_icon
 from lumileaf.ui.capability_labels import display_entry
-from lumileaf.ui.composer import QuestionEdit
+from lumileaf.ui.composer import ResearchComposer
 from lumileaf.ui.skill_mentions import SkillMentions, skill_choices
 from lumileaf.ui.close_button import CloseButton
 from lumileaf.ui.pdf import ContinuousPDF
@@ -633,11 +633,9 @@ class ResearchWorkspace(QWidget):
         self.memory_page.inspect_requested.connect(lambda: self.sidebar_toggle.setChecked(False))
         self.memory_page.hide()
         work.addWidget(self.memory_page, 1)
-        self.composer = QuestionEdit(footer_height=40)
-        self.composer.footer_layout.setContentsMargins(4, 2, 4, 2)
-        self.composer.setObjectName("ResearchComposer")
+        self.composer_panel = ResearchComposer()
+        self.composer = self.composer_panel.editor
         self.composer.setPlaceholderText("输入你的问题…")
-        self.composer.setMaximumHeight(150)
         self.composer.submitRequested.connect(self.start)
         self.send = button("↑", self.send_or_stop, "ResearchSend")
         self.send.setFixedSize(35, 35)
@@ -648,12 +646,11 @@ class ResearchWorkspace(QWidget):
         self.engines.setPlaceholderText("选择引擎")
         self.models = ChatPicker(self)
         self.refresh_models()
-        self.composer.footer_layout.addStretch()
         for control in (self.engines, self.models, self.send):
-            self.composer.footer_layout.addWidget(control)
+            self.composer_panel.footer_layout.addWidget(control)
         self.composer.textChanged.connect(self.update_send)
         self.refresh_engine()
-        work.addWidget(self.composer)
+        work.addWidget(self.composer_panel)
         self.skill_picker = SkillMentions(self, self.composer, self.available_skills)
         self.skill_picker.manage_requested.connect(self.manage_capabilities)
 
@@ -2993,7 +2990,7 @@ class ResearchWorkspace(QWidget):
         self.discussion_space.setVisible(tab == 0)
         self.knowledge.setVisible(tab == 4)
         self.memory_page.setVisible(tab == self.memory_tab)
-        self.composer.setVisible(tab not in (4, self.memory_tab))
+        self.composer_panel.setVisible(tab not in (4, self.memory_tab))
         if tab == self.memory_tab:
             self.memory_page.bind(space, self.notebook.records(space))
             self.detail_slot.setCurrentWidget(self.memory_page.detail)
