@@ -105,8 +105,9 @@ def read_pages(items, query, options, limit, send):
             seen.add(url)
             if len(seen) <= limit.allowance.policy.get("max_web_reads", len(items)):
                 title, markdown = limit.allowance.search(
-                    url, [SERVICE, "web_fetch"], lambda: fetch(url, options, limit.before_dispatch, charge,
-                                                             notice=lambda msg: send("trace", msg)))
+                    url, [SERVICE, "web_fetch"], lambda: limit.allowance.observe_search(
+                        SERVICE, fetch, url, options, limit.before_dispatch, charge,
+                        notice=lambda msg: send("trace", msg)))
                 limit.before_dispatch()
                 item = dict(item, id=url, kind="web", url=url, original_url=url, level="原文",
                             title=title or item.get("title") or url, text=markdown,

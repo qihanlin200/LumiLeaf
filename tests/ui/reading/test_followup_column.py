@@ -562,6 +562,25 @@ class FollowupColumnTests(WindowTestCase):
         self.assertIn('保留的回答', self.window.chat.toPlainText())
         self.assertEqual(self.library.get(paper['id'])['active_session'], first_id)
 
+    def test_followup_and_translation_keep_paper_terminology(self):
+        from lumileaf.services.academic_writing import ACADEMIC_WRITING, TERMINOLOGY
+        with fitz.open() as doc:
+            doc.new_page().insert_text((72, 80), "Agentic Context Engineering (ACE).")
+            paper = self.library.import_pdf(doc.tobytes(), "ACE")
+        self.window.reload(paper["id"])
+        self.window.question.setPlainText("ACE 如何工作？")
+        with patch("lumileaf.ui.window.complete", return_value="ACE【E1】") as complete:
+            self.window.ask()
+            self.wait()
+            messages = complete.call_args.args[2]
+            self.assertIn(ACADEMIC_WRITING, messages[0]["content"])
+            self.assertIn("E1 · ACE（Agentic Context Engineering）", messages[-1]["content"])
+            self.assertEqual(set(self.window.paper["messages"][-1]["citations"]), {"E1"})
+            self.window.show_translation("Agent uses ACE.")
+            self.wait()
+            self.assertIn(TERMINOLOGY, complete.call_args.args[2][0]["content"])
+            self.window.translation_dialog.close()
+
     def test_followup_identity_question_sends_no_paper_evidence(self):
         self.window.paper["messages"].extend([
             {"role": "user", "content": "上一条关于论文的问题"},

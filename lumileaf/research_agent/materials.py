@@ -6,7 +6,10 @@ from lumileaf.services.retrieval import query_terms, terms
 from .citation_format import normalize_page_citations
 from .local_tools import table_number
 from .paper_reading import expanded, design_object
+from .ratio_evidence import core_refs
 from .material_excerpts import excerpt_text, select_spans
+from .search_provenance import EXTERNAL
+from .search_ranking import match_score
 
 
 REFERENCE = re.compile(r"^\s*(?:\[\d+\]\s*\w|references\s*$|参考文献\s*$)|"
@@ -89,12 +92,37 @@ def ranked_candidates(evidence, query, role="", inherited=0, *, prefer_methods=F
         for slot, (depth, direct, action, score, n) in enumerate(sorted(requested)):
             order.append(((0, depth, slot, direct, score, str(source), action, n), n))
     promoted = {candidate[2]: candidate for candidate in best.values()}
-    return [n for _, n in sorted(((1, *promoted[n]) if n in promoted else key, n)
-                                for key, n in order)]
+    ranked = [n for _, n in sorted(((1, *promoted[n]) if n in promoted else key, n)
+                                   for key, n in order)]
+    return list(dict.fromkeys(core_refs(evidence) + ranked))
+
+
+def external_passages(evidence, query):
+    """Give matching originals from distinct external sources a chance in a crowded local context."""
+    ranked = []
+    for n, row in enumerate(evidence, 1):
+        if (row.get("kind") not in EXTERNAL or row.get("level") != "原文"
+                or not row.get("text", "").strip()):
+            continue
+        score = match_score(query, row)
+        if score:
+            ranked.append((-score, n))
+    sources, texts, chosen = set(), set(), []
+    for _, n in sorted(ranked):
+        row = evidence[n-1]
+        if row["id"] not in sources and row["text"] not in texts:
+            chosen.append(n)
+            sources.add(row["id"])
+            texts.add(row["text"])
+            if len(chosen) == 2:
+                break
+    return chosen
 
 
 def segment(number, item, origin=None):
-    origin = origin or item.get("level") or ("学术题录" if item.get("kind") == "academic" else "本地资料")
+    origin = origin or item.get("level") or {"academic": "学术题录", "web": "搜索摘要"}.get(item.get("kind"), "本地资料")
+    if item.get("kind") in EXTERNAL:
+        origin = ("外部网页" if item["kind"] == "web" else "外部学术来源") + " · " + origin
     page = item.get("page")
     location = f" p.{page+1}" if type(page) is int else ""
     text = f"【E{number}】{item.get('title', '')}{location}（{origin}）\n{item['text']}\n\n"
@@ -214,7 +242,8 @@ def pack(evidence, order, budget, query, *, focus=(), byte_limit=True, saved=Non
     return "".join(chosen[n] for n in visible), view
 
 
-def assemble(evidence, budget, query, *, role="", inherited=0, research=True, prefer_methods=False):
+def assemble(evidence, budget, query, *, role="", inherited=0, research=True, prefer_methods=False,
+             external_query=None):
     if research or prefer_methods:
         order = ranked_candidates(evidence, query, role, inherited, prefer_methods=prefer_methods)
     else:
@@ -225,6 +254,11 @@ def assemble(evidence, budget, query, *, role="", inherited=0, research=True, pr
             (rest if item["id"] in seen else first).append(n)
             seen.add(item["id"])
         order = first + rest
+    external = external_passages(evidence, external_query or query)
+    if external:
+        # Preserve the strongest local hit and the existing evidence numbers.
+        local = [n for n in order if evidence[n-1].get("kind") not in EXTERNAL]
+        order = list(dict.fromkeys(local[:1] + external + order))
     unique, duplicates = [], []
     # Preserve the citation numbers already used in upstream findings, even if a
     # repeated hit received a higher score during this pass.
@@ -239,7 +273,7 @@ def assemble(evidence, budget, query, *, role="", inherited=0, research=True, pr
         ref = canonical[key]
         if ref != n:
             duplicates.append(n)
-        if research and n > inherited and selectable(item) and ref not in focus:
+        if (n in external or (research and n > inherited and selectable(item))) and ref not in focus:
             # Reuse the first citation with the new read's heading and block boundaries.
             candidates[ref-1] = item
             focus.add(ref)

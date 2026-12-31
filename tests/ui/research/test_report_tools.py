@@ -214,6 +214,37 @@ class ReportToolTests(unittest.TestCase):
         html, _, _, _ = self.design(doc, plan)
         self.assertNotIn("不存在的推论", html)
 
+    def test_saved_side_charts_follow_lists_and_long_prose_at_full_width(self):
+        readings = ["实验组 66.7", "基线 70.7"]
+        for text, end in (
+            ("3. 实验组 66.7。【E1】\n4. 基线 70.7。【E2】", "</ol>"),
+            ("- 实验组 66.7。【E1】\n- 基线 70.7。【E2】", "</ul>"),
+            # This paragraph only crosses the short-prose limit once reference titles are shown.
+            ("实验组 66.7。【E1】" + "两组使用相同的评测条件。" * 7 + "基线 70.7。【E2】", "</p>"),
+            (TABLE, "</table>"),
+        ):
+            for side in ("left", "right"):
+                with self.subTest(end=end, side=side):
+                    fig = dict(kind="bars", block=1, position=side)
+                    if text != TABLE:
+                        fig["quotes"] = readings
+                    html, _, _, _ = self.design(text, dict(figures=[fig]))
+                    self.assertNotIn('class="pr-aside"', html)
+                    self.assertIn(end + '<figure class="bars">', html)
+                    self.assertEqual(html.count('class="bars"'), 1)
+                    for n in (1, 2):
+                        self.assertEqual(html.count(f'href="#e{n}"'), 1)
+
+    def test_short_prose_respects_chart_side_and_explicit_placements(self):
+        text = "实验组 66.7，基线 70.7。"
+        for position in ("before", "left", "right", "after"):
+            with self.subTest(position=position):
+                fig = dict(kind="bars", block=1, position=position, quotes=["实验组 66.7", "基线 70.7"])
+                html, _, _, _ = self.design(text, dict(figures=[fig]))
+                self.assertEqual('class="pr-aside"' in html, position in ("left", "right"))
+                self.assertEqual(html.index('<figure class="bars">') < html.index(f'<p>{text}</p>'),
+                                 position in ("before", "left"))
+
     def test_invalid_layout_and_capacity_fallback(self):
         for plan in ("<script>bad()</script>", dict(groups=[dict(start=1, end=2)]),
                      dict(groups=[dict(start=1), dict(start=1)])):

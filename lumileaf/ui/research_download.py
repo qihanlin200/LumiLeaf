@@ -4,10 +4,6 @@ from uuid import uuid4
 
 from PySide6.QtCore import QTimer, QUrl, Signal
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
-from PySide6.QtWebEngineCore import (
-    QWebEngineDownloadRequest, QWebEnginePage, QWebEngineProfile, QWebEngineSettings,
-)
-from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from lumileaf.services.lazy import fitz
 from lumileaf.services.research_pdf import MAX_PDF_BYTES, page_pdf_links
@@ -19,6 +15,12 @@ class ResearchDownload(QWidget):
     failed = Signal(str)
 
     def __init__(self, root, parent=None):
+        from .webengine import webengine_available
+        if not webengine_available():
+            raise RuntimeError("当前环境无法启动内置浏览器。")
+        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+
         super().__init__(parent)
         self.root = Path(root) / "research-downloads"
         self.root.mkdir(parents=True, exist_ok=True)
@@ -183,6 +185,7 @@ class ResearchDownload(QWidget):
                             (f" / {total / 1048576:.1f} MB" if total > 0 else ""))
 
     def download_finished(self, generation, request, path):
+        from PySide6.QtWebEngineCore import QWebEngineDownloadRequest
         if not request.isFinished():
             return
         valid = False

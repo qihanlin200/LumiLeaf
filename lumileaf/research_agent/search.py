@@ -8,6 +8,7 @@ from lumileaf.services.identity import KEYRING_SERVICE
 from lumileaf.services.profiles import SEARCH_ENGINES
 from lumileaf.services.lazy import httpx, keyring
 from .policy import Exhausted
+from .search_ranking import ranked_candidates, search_terms
 from lumileaf.logger import get_logger, preview, response_size
 
 
@@ -90,11 +91,15 @@ def search_web(query, *, start=0, engine="bing", timeout=90):
         title = item.get("title")
         if not isinstance(target, str) or not isinstance(title, str) or not title.strip():
             continue
-        parsed = urlsplit(target)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        try:
+            parsed = urlsplit(target)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.port not in (None, 80, 443):
+                continue
+        except ValueError:
             continue
+        snippet = item.get("description") or item.get("snippet")
         results.append(dict(kind="web", id=target, url=target, title=title,
-                            level="搜索摘要", text=item.get("description") or item.get("snippet") or ""))
+                            level="搜索摘要", text=snippet if isinstance(snippet, str) else ""))
     log.info("网页搜索返回：{} 条；前 3 项 {}", len(results),
              [preview(item["title"], 100) for item in results[:3]])
     for rank, item in enumerate(results, start=1):
@@ -220,9 +225,13 @@ def read_public_source(entry, query, limit):
                         type(exc).__name__, _source_label(url), _safe_error_message(exc),
                         monotonic() - started)
         return entry
-    keywords = set(terms(query))
+    keywords = search_terms(query)
     ranked = []
+    seen = set()
     for page, passage in passages:
+        if passage in seen or (page is None and passage == entry.get("title")):
+            continue
+        seen.add(passage)
         score = len(keywords.intersection(terms(passage)))
         if score:
             ranked.append((score, page, passage))
@@ -243,37 +252,28 @@ def retrieve_web_evidence(query, limit, emit, *, search=search_web, read=read_pu
     if maximum <= 0:
         return []
     limit.check()
-    candidates = search(query)
     seen = set()
-    unique = []
-    for item in candidates:
-        if item["id"] not in seen:
-            seen.add(item["id"])
-            unique.append(item)
+    unique = ranked_candidates(query, search(query), seen=seen)
     results = []
     initial = (maximum + 1) // 2
     for item in unique[:initial]:
         limit.check()
         results.append(read(item, query, limit))
     valid = sum(item.get("level") == "原文" and bool(item.get("text")) for item in results)
-    from lumileaf.services.retrieval import query_terms, terms
+    from lumileaf.services.retrieval import terms
     hits = set(terms(" ".join(row.get("text", "") for row in results if row.get("level") == "原文")))
-    unmet = [q for q in questions if query_terms(q) and not query_terms(q).intersection(hits)]
+    unmet = [q for q in questions if (topics := search_terms(q)) and not topics.intersection(hits)]
     if (valid >= (initial + 1) // 2 and not unmet) or len(results) == maximum:
         emit("trace", f"网页检索 · 前 {len(results)} 页读取到 {valid} 条原文")
         return results
     emit("trace", f"网页检索 · 前 {len(results)} 页仅 {valid} 条有效原文，扩展至前 {maximum} 页")
+    opened = {item["id"] for item in unique[:initial]}
     start = 10
     while len(unique) < maximum and start <= maximum:
         limit.check()
         before = len(unique)
         try:
-            for item in search(query, start=start):
-                if item["id"] not in seen:
-                    seen.add(item["id"])
-                    unique.append(item)
-                if len(unique) >= maximum:
-                    break
+            unique.extend(ranked_candidates(query, search(query, start=start), seen=seen))
         except Exhausted as exc:
             emit("trace", str(exc))
         except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
@@ -281,7 +281,13 @@ def retrieve_web_evidence(query, limit, emit, *, search=search_web, read=read_pu
         if len(unique) == before:
             break
         start += 10
-    for item in unique[initial:maximum]:
+    # An entire later page may be off-topic. Compare its fallback hits with earlier
+    # matches, without assuming that the first page filled the initial budget.
+    for item in ranked_candidates(query, unique):
+        if len(results) >= maximum:
+            break
+        if item["id"] in opened:
+            continue
         limit.check()
         results.append(read(item, query, limit))
     emit("trace", f"网页检索 · 共读取 {len(results)} 页，获得 "

@@ -5,12 +5,15 @@ from .presentation import report_composition
 from .delivery import purpose, purpose_prompt
 from .policy import Exhausted
 from .local_tools import column_summary
-from .paper_reading import PDF_LOCK, PaperCache
+from .paper_reading import PDF_LOCK, PaperCache, topic_coverage
+from .search_ranking import search_terms
+from . import ratio_evidence
 from .implementation_sources import RESTRICTED, solution_pages
 from .materials import assemble, missed_pages
+from .search_provenance import check_search_disclosure, search_note
 from .citation_format import (CITATION, CITATION_RULE, UNVERIFIED, mask_unbound_markers,
                               normalize_page_citations, requests_pages, supply_pdf_pages)
-from .evidence_context import citations
+from .evidence_context import citations, evidence_glossary
 from .context_capacity import byte_size, input_capacity, reduced_room
 from urllib.parse import quote
 from threading import Event, Lock
@@ -18,6 +21,7 @@ from time import monotonic
 from statistics import median
 
 from lumileaf.services.analysis import AnalysisStopped, ModelContextLimitError, supports_keyword
+from lumileaf.services.academic_writing import ACADEMIC_WRITING, LABEL_WRITING
 from urllib.parse import urlsplit
 from lumileaf.services.lazy import httpx
 from lumileaf.services.network import complete
@@ -217,19 +221,20 @@ def search_academic(query, *, maximum=16, offset=0, timeout=5):
         log.warning("Crossref 返回 HTTP {}", response.status_code)
     response.raise_for_status()
     sources = []
+    topics = search_terms(query)
+    required = min(3, (len(keywords) + 1) // 2)
     for item in response.json()["message"]["items"]:
         doi = item.get("DOI", "")
         titles = item.get("title") or []
         if not re.fullmatch(r"10\.\d{4,9}/[^\s<>]+", doi) or not titles:
             continue
-        overlap = keywords & academic_terms(titles[0])
-        required = min(3, (len(keywords) + 1) // 2)
-        if len(overlap) < required:
+        overlap = topic_coverage(query, topics & academic_terms(titles[0]), titles[0])
+        if overlap < required:
             continue
         year = (item.get("published", {}).get("date-parts") or [[]])[0]
         venue = (item.get("container-title") or [""])[0]
         details = " · ".join(part for part in (venue, str(year[0]) if year else "", doi) if part)
-        sources.append((len(overlap) / len(keywords),
+        sources.append((overlap / len(keywords),
                         dict(kind="academic", level="题录", id=doi, title=titles[0], text=details,
                              url="https://doi.org/" + quote(doi, safe="/"), pdf_urls=pdf_links(item))))
     sources.sort(key=lambda entry: entry[0], reverse=True)
@@ -439,6 +444,12 @@ def collect_local(run, sources, limit, emit, *, research=True):
     """Shared checkpointed tool pass. Collect passages without generating prose."""
     evidence = list(run["evidence"])
     notes = list(run.get("reading_notes", []))
+    state = run.get("workflow") or {}
+    request = run.get("original_question") or state.get("request") or run.get("question", "")
+    focus = state.get("focus") or ""
+    scope = request + " " + focus
+    ratios = (ratio_evidence.targets(scope) if research
+              and not RESTRICTED.search(scope) and not state.get("closing") else set())
     if research and run["scanned"] < len(sources):
         emit("trace", f"调用工具 · 知识库检索 · {len(sources) - run['scanned']} 份资料")
     if not run["scanned"] and len(sources) > 1:
@@ -452,9 +463,15 @@ def collect_local(run, sources, limit, emit, *, research=True):
             elif source["kind"] == "paper" and research:
                 actions = [a for a in run.get("reads", []) if a["id"] == source["id"]]
                 matches, missing, cached = limit.papers.lookup(source, run["query"], limit, actions)
-                state = run.get("workflow") or {}
-                request = run.get("original_question") or state.get("request") or run.get("question", "")
-                focus = state.get("focus") or ""
+                if (ratios and not limit.finish.is_set()
+                        and (not state.get("documents") or source["id"] in state["documents"])):
+                    paper = limit.papers.cached(source)
+                    if paper:
+                        before = len(matches)
+                        matches = ratio_evidence.select(
+                            paper, scope, ratios, matches, limit.check, directed=bool(actions),
+                            allowance=max(2400, min(16000, 96000 // len(sources))))
+                        emit("trace", f"比例核查 · {before} 个检索命中 · 保留 {len(matches)} 段（含关联原文）")
                 if (matches and purpose(state) == "apply" and not RESTRICTED.search(request + " " + focus)
                         and not limit.finish.is_set() and not state.get("closing")
                         and (not state.get("documents") or source["id"] in state["documents"])):
@@ -536,6 +553,11 @@ def answer_question(run, sources, config, key, theme, limit, emit, *, model=comp
                      "仅在本任务要求对照时制表。")
         if before_web or state.get("purpose"):
             style += purpose_prompt(state)
+        search_state = state
+        if getattr(limit, "allowance", None):
+            search_state = dict(state, search_usage=limit.allowance.channel_usage(),
+                                search_responses=limit.allowance.search_responses())
+        style += search_note(search_state, evidence, requested=run.get("academic"))
         messages = [
             {"role": "system", "content": "你是研究与通用对话助手。直接回应用户。"
              + ("只依据提供的知识库原文回答，不使用模型记忆或外部资料补齐事实。" if run.get("library_only")
@@ -549,7 +571,7 @@ def answer_question(run, sources, config, key, theme, limit, emit, *, model=comp
                 if run.get("web_search") else "")
              + "提供的证据是检索片段，未命中不代表整篇论文或知识库没有相关内容。"
              + "依据不足时说明本轮未检索到足够依据，禁止据此断言原文未给出定义或知识库不存在该内容。"
-             + style
+             + style + ACADEMIC_WRITING
              + run.get("skill_prompt", "")},
             {"role": "user", "content": f"问题：{run['question']}\n计划：{run['plan']}\n"
                                        f"本轮对象：{run.get('lookup_subject', '')}\n近期对话：{history}\n\n原文证据：\n"},
@@ -570,6 +592,7 @@ def answer_question(run, sources, config, key, theme, limit, emit, *, model=comp
             start = monotonic()
             messages[-1]["content"] = prefix
             body, view = assemble(evidence, budget, run["query"] + " " + run["question"],
+                                  external_query=run.get("academic_query"),
                                   role=run.get("role", ""), inherited=run.get("inherited", 0),
                                   research=bool(before_web), prefer_methods=applying)
             allowed = set(view["visible"])
@@ -586,6 +609,8 @@ def answer_question(run, sources, config, key, theme, limit, emit, *, model=comp
                         messages[-1]["content"] += receipt
                     emit("trace", "指定页未展开 · " + omitted)
             messages[-1]["content"] += body
+            spare = None if budget is None else budget - byte_size(messages[-1]["content"][len(prefix):])
+            messages[-1]["content"] += evidence_glossary(evidence, view, room=spare)
             if before_web:
                 view.update(evidence_bytes=byte_size(body), assembly_ms=round((monotonic()-start)*1000, 2),
                             input_bytes=sum(byte_size(m["content"]) for m in messages))
@@ -607,6 +632,8 @@ def answer_question(run, sources, config, key, theme, limit, emit, *, model=comp
                 budget = available if 0 < available < byte_size(body) else reduced_room(body, budget)
                 emit("trace", "模型拒绝超长输入 · 按原文边界重新选材")
         limit.check()
+        if not before_web:
+            answer = check_search_disclosure(answer, search_state, emit)
         answer = normalize_page_citations(answer, evidence, allowed)
         if not before_web and requests_pages(run["question"]):
             answer = supply_pdf_pages(answer, evidence, allowed)
@@ -639,7 +666,7 @@ def json_object(text):
 def expand_mindmap(answer, config, key, limit, *, model=complete, emit=None):
     """Build a navigable hierarchy from explicitly requested material."""
     from .skills import POSTPROCESS_SKILLS
-    system = POSTPROCESS_SKILLS["mindmap"].prompt
+    system = POSTPROCESS_SKILLS["mindmap"].prompt + LABEL_WRITING
     messages = [{"role": "system", "content": system}, {"role": "user", "content": answer}]
     result = traced_model(model, config, key, messages, lambda _: None, limit, emit)
 

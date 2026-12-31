@@ -45,6 +45,44 @@ class BranchTraceTests(WindowTestCase):
                                           sequence=self.run.get("event_sequence", 0)+1,
                                           node_id=node, kind=kind, value=value))
 
+    def test_external_summary_opens_its_own_citation_details_in_both_views(self):
+        w = self.w
+        self.state.update(search_usage={"web": 2, "crossref": 1}, phase="完成", path_step="result")
+        items = [dict(kind="web", id=f"https://example.com/{n}", title=f"外部来源 {n}",
+                      text="不应打印检索原文", level="原文") for n in range(1, 18)]
+        self.event("trace", "外部检索 · 关键词：Agent Memory", "task-1")
+        self.event("trace", "本次外部查询累计 · web 2 次 · crossref 1 次", "task-1")
+        self.event("trace", "外部检索 · 17 条新结果", "task-1")
+        self.event("workflow", (deepcopy(self.state), items))
+        self.event("done", ("已完成", "引用同一网页【E2】【E2】"), "result")
+        w.render_discussion(None)
+        w.render_discussion(self.space)
+        thinking = w.turn_rows[self.run["id"]][-1].thinking
+        thinking.toggle.click()
+        QTest.qWait(60)
+        rows = [r for r in thinking.rows if r.title.text() == "外部检索"]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row.tag.text(), "17 条 · 正文引用 1 条")
+        self.assertLess(row.height(), 50)
+        self.assertFalse(row.body.text())
+        self.assertEqual(row.link.text(), "查看明细 ›")
+        index = row.target[1]
+        for mode in (w.trace.by_time, w.trace.by_branch):
+            mode.click()
+            row.link.click()
+            QTest.qWait(80)
+            self.assertIs(w.tabs.currentWidget(), w.trace)
+            self.assertTrue(w.trace.rows[index].isVisible())
+            labels = " ".join(l.text() for l in w.trace.rows[index].findChildren(QLabel))
+            self.assertIn("正文已引用", labels)
+            self.assertLess(labels.index("外部来源 2"), labels.index("未引用"))
+            self.assertIn("外部来源 17", labels)
+            self.assertNotIn("不应打印检索原文", labels)
+            w.trace.rows[index].tile.clicked.emit()
+        self.run["trace"].pop(index)
+        self.assertTrue(any(r[3] == "17 条 · 正文引用 1 条" for r in activity_rows(self.run, {})))
+
     def test_chronological_trace_keeps_event_identity_across_midnight_and_ties(self):
         for event, stamp in zip(self.run["trace"], ("2026-12-25T00:00:01", "2026-12-24T23:59:59",
                                                     "2026-12-24T23:59:59")):
@@ -826,6 +864,33 @@ class BranchTraceTests(WindowTestCase):
         self.assertGreater(bar.value(), 0)
         self.assertIs(w.tabs.currentWidget(), w.workflow_panel)
 
+    def test_research_panes_share_corners_spacing_and_tab_alignment(self):
+        w = self.w
+        left, center, right = (w.split.widget(i) for i in range(3))
+        gutter = w.split.handleWidth()
+        self.assertEqual(w.layout().getContentsMargins(), (gutter,) * 4)
+        corner = QRect(0, 0, 12, 10)
+        reference = center.grab(corner).toImage()
+        for pane in (left, right):
+            self.assertEqual(pane.grab(corner).toImage(), reference)
+        tabs = w.tabs.tabBar()
+        self.assertEqual(w.work_tabs.mapTo(center, QPoint()), tabs.mapTo(right, QPoint()))
+        self.assertEqual(w.work_tabs.tabRect(0).height(), tabs.tabRect(0).height())
+        self.assertEqual(w.topic_search.x(), w.work_tabs.mapTo(center, QPoint()).x())
+        w.work_tabs.setCurrentIndex(w.memory_tab)
+        self.app.processEvents()
+        self.assertEqual(w.memory_page.detail.geometry(), right.contentsRect())
+        self.assertEqual(right.grab(corner).toImage(), reference)
+
+    def test_narrow_trace_preserves_status_duration_and_full_id_on_hover(self):
+        w = self.w
+        w.split.setSizes([260, 800, w.detail_slot.minimumWidth()])
+        self.show_trace()
+        self.assertEqual(w.trace.run_label.toolTip(), "Run " + self.run["id"][:8])
+        for label in (w.trace.run_status, w.trace.elapsed):
+            self.assertTrue(label.isVisible())
+            self.assertGreaterEqual(label.width(), label.sizeHint().width())
+
     def test_expanding_detail_preserves_canvas_center_and_restores_split(self):
         w = self.w
         sizes = w.split.sizes()
@@ -994,6 +1059,12 @@ class BranchTraceTests(WindowTestCase):
         self.assertTrue(preview.ready, preview.failure)
         return preview
 
+    def report_text(self):
+        preview = self.await_preview()
+        if preview.reader is not None:
+            return preview.reader.toPlainText()
+        return self.report_js("document.querySelector('article').innerText")
+
     def report_js(self, script):
         result = []
         self.await_preview().web.page().runJavaScript(script, result.append)
@@ -1024,7 +1095,7 @@ class BranchTraceTests(WindowTestCase):
             self.assertEqual(w.work_tabs.currentIndex(), 2)
             self.assertFalse(w.report_history.isVisible())
             self.assertEqual(w.report_turn, run["id"])
-            self.assertIn(run["answer"], self.report_js("document.querySelector('article').innerText"))
+            self.assertIn(run["answer"], self.report_text())
             w.work_tabs.setCurrentIndex(0)
             self.app.processEvents()
 
@@ -1048,9 +1119,12 @@ class BranchTraceTests(WindowTestCase):
         w.work_tabs.setCurrentIndex(2)
         self.assertEqual(repeated_title(w.report_history), title)
         w.open_detail(QUrl("research-report:1"))
-        self.assertEqual(self.report_js("document.title"), title)
-        self.assertEqual(self.report_js("document.querySelector('h1').textContent"), title)
-        self.assertIn(again["answer"], self.report_js("document.querySelector('article').innerText"))
+        if self.await_preview().reader is not None:
+            self.assertIn(title, self.report_text())
+        else:
+            self.assertEqual(self.report_js("document.title"), title)
+            self.assertEqual(self.report_js("document.querySelector('h1').textContent"), title)
+        self.assertIn(again["answer"], self.report_text())
         self.assertIn(f"## {title}\n", w.markdown_report(self.space, again))
         with patch("lumileaf.ui.research.QFileDialog.getSaveFileName", return_value=("", "")) as save:
             w.export_report(again)
@@ -1061,6 +1135,13 @@ class BranchTraceTests(WindowTestCase):
         self.run.update(status="已完成", answer="比较【E1】【E2】", evidence=[
             dict(kind="paper", title=title, page=0, text="支持材料") for title in ("Alpha", "Beta")])
         self.w.open_detail(QUrl("research-report:0"))
+        preview = self.await_preview()
+        if preview.reader is not None:
+            self.assertEqual(self.report_text().count("支持材料"), 2)
+            self.assertIn("Alpha", self.report_text())
+            self.assertIn("Beta", self.report_text())
+            self.assertIn('<details id="sources">', preview.path.read_text(encoding="utf-8"))
+            return
         self.assertTrue(self.report_js("""
             (() => {
               const group=document.querySelector('#sources'), header=group.querySelector('summary');
@@ -1101,15 +1182,19 @@ class BranchTraceTests(WindowTestCase):
         self.app.processEvents()
         page = w.report_scroll.widget()
         self.assertTrue(page.isVisible())
-        body = self.report_js("document.querySelector('article').innerText")
+        body = self.report_text()
         self.assertIn("核心判断", body)
         self.assertEqual(body.count("原理说明"), 1)
         self.assertNotIn("原理核验", body)
         self.assertIs(page.layout().itemAt(page.layout().count() - 1).widget(), page.questions)
         self.assertGreater(page.questions.y(), page.preview.geometry().bottom())
-        self.report_js("document.querySelector('.cite').click()")
-        QTest.qWait(60)
-        self.assertTrue(self.report_js("!!document.querySelector('#sources[open] #e1[open]')"))
+        if page.preview.reader is not None:
+            self.assertIn('href="#e1"', page.preview.reader.document().toHtml())
+            page.preview.reader.anchorClicked.emit(QUrl("#e1"))
+        else:
+            self.report_js("document.querySelector('.cite').click()")
+            QTest.qWait(60)
+            self.assertTrue(self.report_js("!!document.querySelector('#sources[open] #e1[open]')"))
         self.assertEqual(w.detail_run[1], 1)
         self.assertFalse(page.questions.content.isVisible())
         w.work_tabs.setCurrentIndex(1)
@@ -1161,6 +1246,11 @@ class BranchTraceTests(WindowTestCase):
         headings = card.findChildren(QLabel, "ReportSectionTitle")
         self.assertEqual([h.parent().objectName() for h in headings], ["ResearchLayoutText"] * 2)
         self.w.open_detail(QUrl("research-report:0"))
+        if self.await_preview().reader is not None:
+            text = self.report_text()
+            self.assertLess(text.index("主要差异"), text.index("比较条件"))
+            self.assertLess(text.index("比较条件"), text.index("计算成本"))
+            return
         self.assertEqual(self.report_js("document.querySelector('.lead').innerText.trim()"), "两种方法的主要差异是检索范围。")
         self.assertTrue(self.report_js("""
             document.querySelector('.lead').getBoundingClientRect().bottom <=
@@ -1189,6 +1279,12 @@ class BranchTraceTests(WindowTestCase):
         self.event("answer_layout", dict(report_design=design))
         self.event("done", ("已完成", answer))
         self.w.open_detail(QUrl("research-report:0"))
+        preview = self.await_preview()
+        if preview.reader is not None:
+            self.assertIn("保留任务必须严格打赢当前版本，且需要核对评测条件", self.report_text())
+            self.assertIn('data-register="blueprint"', preview.path.read_text(encoding="utf-8"))
+            self.assertEqual(preview.reader.horizontalScrollBar().maximum(), 0)
+            return
         self.assertEqual(self.report_js("document.documentElement.dataset.register"), "blueprint")
         self.assertTrue(self.report_js("""
             (() => {
@@ -1222,7 +1318,20 @@ class BranchTraceTests(WindowTestCase):
         QTest.qWait(100)
         sizes = w.split.sizes()
         page = w.report_scroll.widget()
-        web = self.await_preview().web
+        preview = self.await_preview()
+        if preview.reader is not None:
+            browser = preview.reader
+            self.assertEqual(browser.document().toHtml().count("<table"), 2)
+            self.assertGreater(browser.verticalScrollBar().maximum(), 0)
+            QTest.wheelEvent(self.window.windowHandle(), browser.mapTo(self.window, QPoint(80, 100)), QPoint(0, -120))
+            QTest.qWait(160)
+            self.assertGreater(browser.verticalScrollBar().value(), 0)
+            w.sidebar_toggle.click()
+            self.app.processEvents()
+            self.assertIs(w.report_scroll.widget(), page)
+            self.assertTrue(browser.isVisible())
+            return
+        web = preview.web
         self.assertEqual(self.report_js("document.querySelectorAll('table').length"), 2)
         self.report_js("document.querySelectorAll('table')[1].scrollIntoView()")
         start = self.report_js("window.scrollY")
@@ -1255,11 +1364,15 @@ class BranchTraceTests(WindowTestCase):
         self.event("done", ("已完成", "历史结果\n\n|甲|乙|\n|---|---|\n|A|B|"))
         self.w.open_detail(QUrl("research-report:0"))
         page = self.w.report_scroll.widget()
-        body = self.report_js("document.querySelector('article').innerText")
+        body = self.report_text()
         self.assertIn("历史结果", body)
         self.assertNotIn("错误排版", body)
         self.assertNotIn("|", body)
-        self.assertEqual(self.report_js("document.querySelectorAll('table').length"), 1)
+        preview = self.await_preview()
+        if preview.reader is not None:
+            self.assertEqual(preview.reader.document().toHtml().count("<table"), 1)
+        else:
+            self.assertEqual(self.report_js("document.querySelectorAll('table').length"), 1)
         self.assertIs(page.layout().itemAt(page.layout().count() - 1).widget(), page.questions)
         self.assertFalse(page.questions.isVisible())
 
@@ -1344,18 +1457,27 @@ class BranchTraceTests(WindowTestCase):
                    return_value=(str(root / "paper"), "PDF 文档 (*.pdf)")):
             w.export_report(self.run)
         preview = self.await_preview()
-        self.assertEqual(self.report_js("document.querySelectorAll('.figure svg').length"), 1)
-        self.assertEqual(self.report_js("document.querySelectorAll('.ve-bars').length"), 2)
+        if preview.reader is not None:
+            self.assertIn("sequenceDiagram", self.report_text())
+            self.assertIn("Third source excerpt", self.report_text())
+            self.assertNotIn("lumileafReady", self.report_text())
+            self.assertNotIn("Uncited", self.report_text())
+        else:
+            self.assertEqual(self.report_js("document.querySelectorAll('.figure svg').length"), 1)
+            self.assertEqual(self.report_js("document.querySelectorAll('.ve-bars').length"), 2)
         for _ in range(500):
             if not preview.printing:
                 break
             QTest.qWait(20)
         self.assertFalse(self.errors)
         with fitz.open(root / "paper.pdf") as pdf:
-            printed = "".join(page.get_text() for page in pdf)
+            from unicodedata import normalize
+            # macOS can encode the identical 方 glyph as a Kangxi radical in Qt PDFs.
+            printed = normalize("NFKC", "".join(page.get_text() for page in pdf))
             self.assertIn("验证方案", printed)
             self.assertIn("Third source excerpt", printed)
-        self.assertFalse(self.report_js("document.querySelector('#sources').open"))
+        if preview.web is not None:
+            self.assertFalse(self.report_js("document.querySelector('#sources').open"))
         next(b for b in self.window.findChildren(QMessageBox) if b.isVisible()).reject()
         with patch("lumileaf.ui.research.QFileDialog.getSaveFileName",
                    return_value=(str(root / "paper.html"), "")):
@@ -1417,7 +1539,7 @@ class BranchTraceTests(WindowTestCase):
             dict(component="Callout", items=[dict(title="草稿", blocks=[0])])]))
         self.w.open_detail(QUrl("research-report:0"))
         page = self.w.report_scroll.widget()
-        self.assertIn("原理", self.report_js("document.querySelector('article').innerText"))
+        self.assertIn("原理", self.report_text())
         self.assertNotIn("secret draft", page.preview.path.read_text(encoding="utf-8"))
         self.assertFalse(any("secret draft" in x.text() for x in page.findChildren(QLabel)))
         with TemporaryDirectory() as root:

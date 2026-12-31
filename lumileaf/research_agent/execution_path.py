@@ -4,6 +4,7 @@
 from .dependencies import dependencies, task_label, task_layers
 from .evidence_context import quality_text
 from .path_events import supplement_evidence, supplement_summary
+from .search_provenance import run_receipt
 
 
 def _draft_returns(state, visits):
@@ -376,6 +377,7 @@ def trace_payload(run):
                 revision_history=state.get("revision_history", []),
                 final_reviews=state.get("final_reviews", []), publication=state.get("publication"),
                 usage=state.get("usage"), session_id=run.get("session_id"), epoch=run.get("epoch"),
+                external_search=run_receipt(run),
                 plan_version=state.get("plan_version"), abilities=state.get("abilities"),
                 conflicts=state.get("conflicts", []), withheld=state.get("withheld"),
                 quality=state.get("quality"), claims=state.get("claims", []),

@@ -4,6 +4,7 @@ import json
 import re
 
 from lumileaf.services.analysis import AnalysisStopped, ModelContextLimitError
+from lumileaf.services.academic_writing import LABEL_WRITING
 from lumileaf.services.retrieval import query_terms
 from .material_excerpts import excerpt_text, select_spans
 from .agent_skills import BUNDLED
@@ -29,7 +30,7 @@ FIGURE_NAMES = {"flowchart": "流程图", "sequence": "时序图", "overview": "
 
 
 def design_prompt():
-    return (BUNDLED / "answer-layout/references/report.md").read_text(encoding="utf-8").strip()
+    return (BUNDLED / "answer-layout/references/report.md").read_text(encoding="utf-8").strip() + LABEL_WRITING
 
 
 def _visuals(policy):
@@ -153,6 +154,7 @@ def plan_report(run, state, evidence, limit, emit, call, config):
     try:
         data = _planning_material(run, state, evidence, visuals)
         prompt = (BUNDLED / "answer-layout/references/outline.md").read_text(encoding="utf-8")
+        prompt += LABEL_WRITING
         capacity = input_capacity(config, stage="layout")
         room = None if capacity is None else capacity - byte_size(prompt)
         full = _json(data)

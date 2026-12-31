@@ -11,11 +11,12 @@ from PySide6.QtWidgets import (
 )
 
 from lumileaf.research_agent.path_events import supplement_result
+from lumileaf.research_agent import search_provenance
 from lumileaf.research_agent.dependencies import task_label
 from .markdown import MarkdownBrowser
 from .research_overview import clickable, divider, label
 from .research_path import ExecutionPathView
-from .research_trace import TraceIcon
+from .research_trace import TraceIcon, memory_summary
 from .theme import theme_color
 from .work_rail import WorkRailButton
 
@@ -254,6 +255,12 @@ def activity_rows(run, calls):
                 if 0 < number <= len(tasks) and tasks[number-1].get("collect_only"):
                     shared[f"task-{number}"] = indices[0]
     results = set()
+    search_index = search_provenance.summary_event(run)
+    if search_index is not None:
+        # Finished turns open at the top. Keep the aggregate visible above the event timeline.
+        tag = search_provenance.summary_text(search_provenance.run_receipt(run))
+        target = ("trace", search_index)
+        yield target, "research", "外部检索", tag, "", "", target
     for i, (stamp, message) in enumerate(events[offset:], offset):
         title, _, body = message.partition(" · ")
         key = owners.get(str(i), "")
@@ -269,6 +276,12 @@ def activity_rows(run, calls):
                 calls.pop(key, None)
         row_key = ("trace", i)
         tag, symbol = "", "trace"
+        if search_index is not None and (
+                i == search_index or title == "本次外部查询累计"
+                or (title == "外部检索" and (body.startswith("关键词：") or re.match(r"\d+ 条", body)))
+                or (title == "网页检索" and body.startswith(("前 ", "共读取 ")))
+                or (title == "调用工具" and body in ("网页检索", "学术题录检索"))):
+            continue
         if title in ("开始处理提问", "研究模式", "意图分流", "建立页索引", "复用页索引",
                      "选材", "本地排版", "研究流程", "研究中消息"):
             continue
@@ -304,7 +317,10 @@ def activity_rows(run, calls):
                     preview = tool_preview(run, task, name)
                     if preview:
                         body = name + " · " + preview
-        if title == "补查结果":
+        summary = memory_summary(title, body, run.get("recalled"))
+        if summary:
+            tag, body, target = summary, "", ("trace", i)
+        elif title == "补查结果":
             body = supplement_result(run, key, body)
         elif title in ("调用工具", "本地工具", "加载 Skill", "加载领域 Skill"):
             name, _, body = body.partition(" · ")
@@ -528,6 +544,9 @@ class ActivityRow(QWidget):
             self.thinking.output_requested.emit(self.thinking.run["id"], self.target)
 
     def toggle_body(self, opened):
+        if not self.toggle.isCheckable():
+            self.open_detail()
+            return
         self.thinking.scroll.stop_following()
         self.thinking.body.following = False
         if opened:
@@ -546,6 +565,8 @@ class ActivityRow(QWidget):
         if self.snapshot == data:
             return
         self.key, symbol, title, tag, body, time, self.target = data
+        trace_link = isinstance(self.target, tuple) and self.target[0] == "trace"
+        self.link.setText("查看明细 ›" if trace_link else "查看详情 ›")
         self.link.setVisible(self.target is not None)
         self.link.setAccessibleName(f"{title} {tag} {self.link.text()}")
         if not self.snapshot or symbol != self.snapshot[1]:
@@ -555,10 +576,13 @@ class ActivityRow(QWidget):
         self.tag.setText(tag)
         self.time.setText(time)
         self.toggle.setAccessibleName(" ".join(filter(None, (title, tag, time))))
-        self.toggle.setEnabled(bool(body))
+        self.toggle.setCheckable(not trace_link)
+        self.toggle.setEnabled(bool(body) or trace_link)
         self.arrow.setVisible(bool(body))
         self.body.setText(body)
         self.disclose(bool(body) and self.key not in self.thinking.collapsed)
+        if trace_link:
+            self.toggle.setToolTip(f"在执行追踪中查看{title}明细")
         self.snapshot = data
 
     def paintEvent(self, event):

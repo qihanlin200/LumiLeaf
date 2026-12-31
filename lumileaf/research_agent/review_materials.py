@@ -10,6 +10,7 @@ from .materials import render_passage
 from .citation_format import CITATION
 from .review_protocol import encode
 from .revisions import open_issues
+from .ratio_evidence import core_refs
 
 
 class ReviewSpaceError(ValueError):
@@ -19,6 +20,7 @@ class ReviewSpaceError(ValueError):
 def review_sources(state, evidence, cited):
     """Keep counterexamples and current repairs in every mode, including application."""
     protected = list(state.get("new_refs", []))
+    protected.extend(core_refs(evidence))
     protected.extend(n for n in state.get("delivery_view", {}).get("reread", []) if n in cited)
     protected.extend((state.get("review_read") or {}).get("refs", []))
     for entry in (*state.get("conflicts", []), *open_issues(state)):

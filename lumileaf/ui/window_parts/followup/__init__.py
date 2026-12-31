@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from threading import Event
 from lumileaf.services.identity import KEYRING_SERVICE
+from lumileaf.services.academic_writing import ACADEMIC_WRITING, glossary
 from lumileaf.services.lazy import keyring
 from lumileaf.services.network import complete
 from lumileaf.ui.prompts.followup import FOLLOWUP_INSTRUCTION
@@ -230,10 +231,12 @@ class FollowupMixin:
                         index = PassageIndex(doc)
                 if not index.passages:
                     raise ValueError("PDF 无可提取文本，首版不支持 OCR。")
+                originals = []
                 context, sources = index.context(
                     question, room if room is not None else 30000, selection=quote_passage, quote=quote,
-                    byte_limit=room is not None,
+                    byte_limit=room is not None, originals=originals,
                 )
+                context += glossary(originals, room=None if room is None else room - byte_size(context))
         except Exception as exc: self.error(str(exc)); return
         messages = [{"role": "system", "content": instruction}]
         user_content = evidence_header + context + question_header + prompt if context else prompt
@@ -314,6 +317,8 @@ class FollowupMixin:
             raise ValueError("继续追问需要使用原来的模型配置。")
         partial = resume['partial']
         messages = list(resume['messages'])
+        if messages and messages[0]["role"] == "system" and ACADEMIC_WRITING not in messages[0]["content"]:
+            messages[0] = dict(messages[0], content=messages[0]["content"] + ACADEMIC_WRITING)
         if partial:
             messages.append({"role": "assistant", "content": partial})
         messages.append({"role": "user", "content":

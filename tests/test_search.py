@@ -7,13 +7,89 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QUrl
 
-from lumileaf.research_agent.operations import RunLimit
+from lumileaf.research_agent.operations import RunLimit, search_academic
 from lumileaf.research_agent.search import read_public_source, retrieve_web_evidence, search_web
+from lumileaf.research_agent.search_ranking import match_score, ranked_candidates
 from lumileaf.research_agent.workflow import execute
 from lumileaf.ui.research import ResearchWorkspace
 
 
 class SearchTests(unittest.TestCase):
+    def test_crossref_matches_translated_concepts_without_counting_synonyms_twice(self):
+        import httpx
+
+        rows = [{"DOI": "10.1010/1", "title": ["Agent Memory Update"]},
+                {"DOI": "10.1010/2", "title": ["Agent Behavior"]},
+                {"DOI": "10.1010/3", "title": ["Study of Evolution and Evolving Methods"]}]
+        response = httpx.Response(200, json={"message": {"items": rows}},
+                                  request=httpx.Request("GET", "https://api.crossref.org/works"))
+        with patch("httpx.get", return_value=response):
+            hits = search_academic("Agent 记忆 进化")
+        self.assertEqual([item["id"] for item in hits], ["10.1010/1"])
+
+    def test_rank_before_reads_excludes_navigation_and_preserves_original_urls(self):
+        def candidate(url, title):
+            return dict(kind="web", id=url, url=url, title=title, level="搜索摘要")
+
+        strong = candidate("https://example.org/p?id=1&utm_source=listing#abstract", "Evolving agent memory")
+        different = candidate("https://example.org/p?id=2", "Agent memory")
+        pages = [
+            candidate("https://openreview.net/revisions?id=1", "Revision history for Evolving agent memory"),
+            candidate("https://www.google.com/goto?url=opaque", "Evolving agent memory"),
+            candidate("https://example.org/other", "Off-topic results"),
+            candidate("https://example.org/p/?id=1", "Memory"),
+            different, strong,
+        ]
+        read = Mock(side_effect=lambda item, *_: dict(item, level="原文", text="Agent memory"))
+        results = retrieve_web_evidence("Agent 记忆进化", Mock(), Mock(), maximum=3,
+                                        search=lambda _: pages, read=read)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [strong, different])
+        self.assertEqual(results[0]["url"], strong["url"])
+        self.assertEqual(ranked_candidates("revision history", pages[:2]), [pages[0]])
+
+    def test_new_result_page_fills_holes_after_filtering_and_skips_duplicate_urls(self):
+        first = dict(id="https://example.org/a?utm_source=test", title="Agent memory")
+        second = dict(id="https://example.org/b", title="Agent memory")
+        pages = [[dict(id="https://www.google.com/goto?url=opaque"), first],
+                 [dict(id="https://example.org/a#notes", title="Memory"), second]]
+        search = Mock(side_effect=pages)
+        results = retrieve_web_evidence("agent memory", Mock(), Mock(), maximum=10,
+                                        search=search, read=lambda item, *_: item)
+        self.assertEqual(results, [first, second])
+        self.assertEqual(search.call_count, 2)
+
+    def test_rank_academic_candidates_across_pages_without_promoting_metadata(self):
+        partial = dict(kind="academic", id="10.1234/a", title="Memory", level="题录")
+        strong = dict(kind="academic", id="10.1234/B", title="Memory update in agents", level="题录")
+        duplicate = dict(strong, id="10.1234/b")
+        query = "Agent 记忆更新"
+        self.assertGreater(match_score(query, strong), match_score(query, partial))
+        self.assertEqual(match_score(query, dict(partial, title="Unrelated", text="Agent Memory Journal")), 0)
+        self.assertEqual(ranked_candidates(query, [partial, strong, duplicate]), [strong, partial])
+        self.assertEqual(strong["level"], "题录")
+
+    def test_unrelated_second_page_is_not_read_when_first_page_has_topic_matches(self):
+        first = dict(id="https://example.org/a", title="Agent memory")
+        search = Mock(side_effect=[[first], [dict(id="https://example.org/b", title="Unrelated")]])
+        read = Mock(side_effect=lambda item, *_: item)
+        results = retrieve_web_evidence("agent memory", Mock(), Mock(), search=search, read=read)
+        self.assertEqual(results, [first])
+        self.assertEqual(read.call_count, 1)
+
+    def test_public_source_matches_translated_terms_and_discards_repeated_headings(self):
+        import httpx
+
+        url = "https://example.org/article"
+        entry = dict(kind="web", url=url, title="Memory update", level="搜索摘要", text="Snippet")
+        paragraph = "We evaluate evolving memory over repeated trials."
+        html = f"<h1>Memory update</h1><p>{paragraph}</p><p>{paragraph}</p>"
+        response = httpx.Response(200, text=html, request=httpx.Request("GET", url))
+        with patch("socket.getaddrinfo", return_value=[(None, None, None, None, ("93.184.215.14", 443))]), \
+             patch("lumileaf.research_agent.search.httpx.stream", return_value=nullcontext(response)):
+            result = read_public_source(entry, "记忆进化", RunLimit())
+        self.assertEqual(result["level"], "原文")
+        self.assertEqual(result["text"], paragraph)
+
     def test_public_source_http_status_logs_status_and_safe_redirect(self):
         import httpx
 

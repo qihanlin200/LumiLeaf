@@ -141,9 +141,15 @@ def atomic_write(path, content):
 class ResearchStore:
     def __init__(self, path):
         self.path = Path(path)
+        self.selection_path = self.path.with_suffix(".selection.json")
         self._writer = Lock()
         self._latest = None
         self._base = None
+
+    def save_selection(self, spaces):
+        """Persist navigation without rewriting research history or waiting on a checkpoint."""
+        selection = {space["id"]: space["session_id"] for space in spaces}
+        atomic_write(self.selection_path, json.dumps(selection, ensure_ascii=False))
 
     def load(self):
         if not self.path.exists():
@@ -152,6 +158,15 @@ class ResearchStore:
         spaces = json.loads(original)
         if not isinstance(spaces, list):
             raise ValueError("研究记录格式无效")
+        try:
+            selection = json.loads(self.selection_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            selection = {}
+        if isinstance(selection, dict):
+            for space in spaces:
+                key = selection.get(space.get("id"))
+                if key and any(s.get("id") == key for s in space.get("sessions", [])):
+                    space["session_id"] = key
         updated = deepcopy(spaces)
         version = max((s.get("schema_version", 1) for s in spaces), default=1)
         if version > SCHEMA_VERSION:
@@ -195,6 +210,12 @@ class ResearchStore:
         data = json.dumps(spaces, ensure_ascii=False).encode("utf-8")
         with self._writer:
             atomic_write(self.path, (data,))
+        # The full save includes the selection. A queued checkpoint from the
+        # previous snapshot can no longer overwrite it.
+        try:
+            self.selection_path.unlink(missing_ok=True)
+        except OSError:
+            pass  # The research data was already committed.
         # Between explicit saves only the live run changes. Retain the exact
         # surrounding JSON so progress updates never encode historical traces.
         for space in spaces:

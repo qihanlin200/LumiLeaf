@@ -2,11 +2,13 @@
 import re
 
 from lumileaf.services.analysis import ModelContextLimitError
+from lumileaf.services.academic_writing import LABEL_WRITING
 
 from ..inquiry import PLAN_GUIDE as INQUIRY_GUIDE, initialize, reading_guide
 from ..local_tools import table_number
 from ..catalog import catalog_window, document_ids, title_mentions
 from ..paper_reading import navigation, reading_requests
+from ..ratio_evidence import GUIDE, targets
 from ..delivery import (PLAN_GUIDE, delivery_for, expands_scope, inventory_requested, paper_only,
                         purpose, purpose_prompt, source_constraint)
 from ..operations import CITATION, json_object
@@ -168,6 +170,7 @@ def plan_node(_, *, run, state, publish, emit, call, sources=(), check=lambda: N
     compare = False
     if not tasks:
         publish("规划")
+        deep = "deep_search" in run.get("requested_modes", ()) and run.get("academic")
         profile = run.get("workflow_profile", {})
         maximum = profile.get("max_tasks", run.get("policy", {}).get("max_tasks", DEFAULTS["max_tasks"]))
         minimum = profile.get("min_tasks", 1)
@@ -202,6 +205,17 @@ def plan_node(_, *, run, state, publish, emit, call, sources=(), check=lambda: N
             + run.get("domain_plan_prompt", "") + PLAN_GUIDE + INQUIRY_GUIDE
             + reading_guide(state, run["question"])
             + (purpose_prompt(state) if state.get("purpose") else ""))
+        if deep:
+            system += ("用户明确要求深度搜索，至少一个取证任务须设置 web=true 并给出 external_query。"
+                       "检索词聚焦本题的研究对象、机制和待验证条件，优先查找原始论文、官方文档或可复现实验。"
+                       "多次检索应分别核实不同证据缺口，避免重复泛搜。"
+                       "外部查询仅用本轮问题中的公开关键词，不包含本地原文、记忆或历史对话。")
+        ratios = targets(run["question"])
+        if ratios:
+            system += (GUIDE + "查明同一比例的不同口径通常可由一个本地取证任务完成。"
+                       "查询包含原文语种的指标名和百分数。未指定论文且出处不明时，在授权范围全文检索，"
+                       "documents 留空，不猜页码或通读整篇。")
+        system += LABEL_WRITING
         domains = domain_constraints(run)
         if domains:
             system += ("每个任务用 domain 指明所属领域，分别遵守该领域的上限。领域设置为 " + str(domains))
@@ -361,6 +375,10 @@ def plan_node(_, *, run, state, publish, emit, call, sources=(), check=lambda: N
         for change in changes:
             record(state, "refine_plan", change)
             emit("trace", "优化计划 · " + change)
+        if deep and not any(t["web"] for t in tasks):
+            # A local-only plan would bypass retrieval entirely in combined reading.
+            tasks[0]["web"] = True
+            emit("trace", "深度搜索 · 按本轮要求补充外部检索")
         local = (structured and not compare and bool(sources) and state["purpose"] != "paper_review"
                  and not any(t["web"] for t in tasks) and not any(e.get("independent_check") for e in valid))
         design = (local and state["purpose"] == "apply" and run.get("library_only") and not inventory_requested(run)
@@ -388,6 +406,8 @@ def plan_node(_, *, run, state, publish, emit, call, sources=(), check=lambda: N
                  and not any(g.get("kind") in ("execution", "experiment") for g in plan.get("goals", [])))
         state["combined_reading"] = bool(local and all(
             t["role"] == "资料研究" or (table and t["role"] == "实验核查")
+            or (ratios and run.get("library_only") and not t["depends_on"]
+                and t["role"] in ("实验核查", "反例检索"))
             or (design and t["role"] in ("实验核查", "交叉分析")) for t in tasks))
         if state["combined_reading"]:
             for task in tasks:

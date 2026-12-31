@@ -45,7 +45,8 @@ class ReviewProtocolTests(TestCase):
     def test_json_requires_one_unambiguous_record(self):
         self.assertEqual(read_record('```json\n{"verdict":"REWORK"}\n```'), dict(verdict="REWORK"))
         for text in ('{"verdict":"REWORK","verdict":"PASS"}', '{"a":{"b":0,"b":1}}',
-                     '{"verdict":"PASS"}{}', '[]', '{"verdict":'):
+                     '{"verdict":"PASS"}{}', '[]', '{"verdict":', '{"issues":[,]}',
+                     '{"verdict":"REWORK","verdict":"PASS",}', '{"verdict":"PASS",'):
             with self.subTest(text=text), self.assertRaises(ReviewFormatError):
                 read_record(text)
 

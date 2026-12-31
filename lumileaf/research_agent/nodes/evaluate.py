@@ -1,6 +1,7 @@
 """Let the principal agent update its questions and select the next bounded action."""
 import json
 
+from lumileaf.services.academic_writing import ACADEMIC_WRITING
 from ..context_capacity import input_capacity, byte_size, request_with_evidence
 from ..synthesis import collect_solutions
 from ..catalog import catalog_window
@@ -9,6 +10,7 @@ from ..inquiry import DECISION_GUIDE, decision_guide, describe, apply_updates, i
 from ..operations import json_object
 from ..paper_reading import navigation, reading_requests
 from ..materials import ranked_candidates
+from ..ratio_evidence import GUIDE, core_refs
 from ..decisions import (delivery_calls, advance, can_branch, decision_delta, decision_inputs, fits, followup, remaining_calls,
                          supplement_budget, update_findings)
 from ..evidence_context import local_batch, local_context, commit_findings
@@ -54,7 +56,7 @@ def missed_documents(tasks, window, evidence):
 
 def decision_instruction(state, run, *, collected, pending, budget, broaden, pdf, missed):
     """Describe only actions that the scheduler can actually take this turn."""
-    parts = [DECISION_GUIDE, purpose_prompt(state), decision_guide(state),
+    parts = [DECISION_GUIDE, ACADEMIC_WRITING, purpose_prompt(state), decision_guide(state),
              reading_guide(state, run.get("question", "")), run.get("domain_evaluate_prompt", "")]
     parts.append("发现只写决定结论的条件、证据和缺口，避免抄录长段原文或预写报告。"
                  "需要换算时在发现中给出核对过的算式、单位、分母和适用范围。")
@@ -180,6 +182,8 @@ def evaluate_node(_, *, state, evidence, call, emit, run=None, sources=(), limit
         local = local_context(state, evidence, refs, batch.get("excerpts", []))
         system = decision_instruction(state, run, collected=local, pending=pending, budget=budget,
                                       broaden=broaden, pdf=pdf, missed=missed)
+        if refs.intersection(core_refs(evidence)):
+            system += GUIDE
         prompt = decision_context(state, run, refs, batch, review, collected=local, pending=pending,
                                   catalog=catalog, omissions=omissions, budget=budget)
         if batches:
@@ -206,7 +210,7 @@ def evaluate_node(_, *, state, evidence, call, emit, run=None, sources=(), limit
         batches = []
         while True:
             raw, batch = request_with_evidence(
-                model_config, prepare, call, emit,
+                model_config, prepare, call, emit, term_sources=evidence,
                 originals=evidence if state.get("combined_reading") and not audit else None)
             result = json_object(raw)
             batches.append((result, batch))

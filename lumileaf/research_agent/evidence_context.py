@@ -2,14 +2,31 @@
 import re
 from itertools import zip_longest
 
+from lumileaf.services.academic_writing import glossary
 from .citation_format import CITATION, UNVERIFIED, mask_unbound_markers, requests_pages, supply_pdf_pages
-from .materials import pack, selectable
+from .materials import pack, selectable, external_passages
 from .material_excerpts import configuration_spans, merged
+from .ratio_evidence import core_refs
 
 
 def level(entry):
     default = {"academic": "题录", "web": "搜索摘要"}.get(entry.get("kind"), "原文")
     return entry.get("level") or default
+
+
+def evidence_glossary(evidence, view, *, room=None, expanded=()):
+    """Index only the originals selected for this call, keeping disjoint excerpts separate."""
+    def passages():
+        spans = {row["ref"]: row["spans"] for row in view.get("excerpts", ())}
+        for n in view["visible"]:
+            entry = evidence[n-1]
+            if level(entry) != "原文":
+                continue
+            text = entry["text"]
+            for a, b in spans.get(n, [(0, len(text))]):
+                yield entry.get("id", n), f"E{n}", text[a:b]
+
+    return glossary(passages(), room=room, expanded=expanded)
 
 
 def citations(text):
@@ -96,7 +113,15 @@ def commit_findings(state, claims, visible):
 def evidence_view(state, evidence, emit, *, budget=None, byte_limit=False, restrict=None, first=(), expand=()):
     # Numbering never changes, including when new evidence jumps to the front.
     checks = state.get("source_checks", []) if restrict is None else []
-    priority = [*first, *(row["ref"] for row in checks), *state.get("new_refs", []), *batch_order(state)]
+    core = core_refs(evidence) if restrict is None else []
+    query = " ".join(task.get("query", "") + " " + task.get("question", "") for task in state["tasks"])
+    search = " ".join(t["external_query"] for t in state["tasks"] if t.get("external_query"))
+    external = external_passages(evidence, search or query or state.get("goal", "")) if restrict is None else []
+    priority = [*core, *first, *(row["ref"] for row in checks), *state.get("new_refs", []), *batch_order(state)]
+    if external:
+        # Keep explicit requirements and the first requested passage ahead of supplemental material.
+        slot = len(core) + int(bool(first))
+        priority[slot:slot] = external
     for question in state.get("questions", []):
         priority.extend(question.get("against", []))
         priority.extend(question.get("refs", []))
@@ -133,7 +158,8 @@ def evidence_view(state, evidence, emit, *, budget=None, byte_limit=False, restr
     # Restricted reviews must see the original or a previously delivered excerpt.
     focus = {n for n in set(priority).intersection(order)
              if budget is not None and restrict is None and (n in saved or selectable(evidence[n-1]))}
-    query = " ".join(task.get("query", "") + " " + task.get("question", "") for task in state["tasks"])
+    if budget is not None:
+        focus.update(external)
     body, view = pack(evidence, order, budget, query, focus=focus, byte_limit=byte_limit, saved=saved, pinned=pinned)
     emit("trace", f"原文回读 · {len(view['visible'])}/{len(order)} · "
          f"其中节选 {len(view.get('excerpts', []))} · 未展开 {len(view['skipped'])}")

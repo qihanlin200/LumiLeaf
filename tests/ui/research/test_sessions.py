@@ -4,8 +4,8 @@ import time
 from unittest.mock import patch
 
 import httpx
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QUrl
-from PySide6.QtGui import QContextMenuEvent
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer, QUrl
+from PySide6.QtGui import QContextMenuEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractSlider
 from PySide6.QtWidgets import QPushButton, QPlainTextEdit, QDialog
@@ -72,6 +72,98 @@ class SessionTests(WindowTestCase):
         self.assertIn("完整回答", reply.text())
         thinking.toggle.click()
         self.assertEqual(thinking.rows[0].title.text(), "对话与决策")
+
+    def test_streamed_reply_tracks_last_line_until_reader_scrolls_up(self):
+        w = self.w
+        area = w.discussion_space
+        bar = area.verticalScrollBar()
+        _, reply, _, _, _ = self.start_pending_turn()
+        w.on_event("trace", "记忆召回 · " + "关键发现、方案与取舍、待核对问题 " * 30)
+        w.on_event("trace", "对话与决策 · 结合本会话上下文")
+        chunk = "这一步需要记录反馈，并比较前后两个版本的结果。\n\n" * 12
+
+        def wheel(pixels):
+            event = QWheelEvent(QPointF(), QPointF(), QPoint(0, pixels), QPoint(), Qt.MouseButton.NoButton,
+                                Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False)
+            self.app.sendEvent(reply, event)
+
+        for _ in range(3):
+            w.on_event("chunk", chunk)
+            QTest.qWait(75)
+            self.assertEqual(bar.value(), bar.maximum())
+            self.assertLess(reply.mapTo(area.viewport(), reply.rect().bottomLeft()).y(), area.viewport().height())
+        self.assertGreater(bar.maximum(), 150)
+        wheel(140)
+        paused = bar.value()
+        self.assertEqual(paused, bar.maximum() - 140)
+        w.on_event("chunk", chunk)
+        QTest.qWait(75)
+        self.assertEqual(bar.value(), paused)
+        wheel(-bar.maximum())
+        wheel(-20)  # Touchpad momentum at the bottom should not cancel following.
+        w.on_event("chunk", chunk)
+        QTest.qWait(75)
+        self.assertEqual(bar.value(), bar.maximum())
+        w.on_event("done", ("已完成", chunk * 5))
+        QTest.qWait(75)
+        self.assertEqual(bar.value(), bar.maximum())
+
+    def test_lookup_stream_respects_history_and_scrollbar_drag(self):
+        w = self.w
+        self.space["runs"].append(dict(id="past", question="之前的问题", answer="早先的回答\n\n" * 40,
+                                       status="已完成", workflow={}, sources=[], trace=[], evidence=[]))
+        w.switch_space()
+        self.start_pending_turn()
+        w.on_event("workflow", (dict(mode="lookup", tasks=[], path_step="answer"), []))
+        QTest.qWait(60)
+        bar = w.discussion_space.verticalScrollBar()
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderPageStepSub)
+        paused = bar.value()
+        self.assertLess(paused, bar.maximum())
+        chunk = "本次检索到的文献证据。\n\n" * 30
+        w.on_event("chunk", chunk)
+        QTest.qWait(75)
+        self.assertEqual(bar.value(), paused)
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderToMaximum)
+        w.on_event("chunk", chunk)
+        QTest.qWait(75)
+        self.assertEqual(bar.value(), bar.maximum())
+        bar.setSliderDown(True)
+        bar.setSliderPosition(bar.maximum() - 120)
+        paused = bar.value()
+        w.on_event("chunk", chunk)
+        QTest.qWait(75)
+        self.assertEqual(bar.value(), paused)
+        bar.setSliderPosition(bar.maximum())
+        bar.setSliderDown(False)
+        w.on_event("chunk", chunk)
+        QTest.qWait(75)
+        self.assertEqual(bar.value(), bar.maximum())
+        w.on_event("done", ("已完成", chunk * 4))
+
+    def test_live_scroll_choice_survives_visiting_another_tab(self):
+        w = self.w
+        self.start_pending_turn()
+        bar = w.discussion_space.verticalScrollBar()
+        chunk = "对话中的补充说明。\n\n" * 38
+        w.on_event("chunk", chunk)
+        QTest.qWait(75)
+        self.assertGreater(bar.maximum(), 100)
+        for following in (True, False):
+            if not following:
+                bar.setValue(bar.value() - 100)
+            position = bar.value()
+            w.work_tabs.setCurrentIndex(3)
+            w.on_event("chunk", chunk)
+            QTest.qWait(75)
+            self.assertEqual(w.work_tabs.currentIndex(), 3)
+            w.work_tabs.setCurrentIndex(0)
+            QTest.qWait(75)
+            self.assertGreater(bar.maximum(), position + 100)
+            self.assertEqual(bar.value(), bar.maximum() if following else position)
+        w.on_event("done", ("已完成", chunk * 3))
+        QTest.qWait(75)
+        self.assertEqual(bar.value(), position)
 
     def test_lookup_progress_links_to_output_and_finishes_on_another_tab(self):
         w = self.w
@@ -307,6 +399,27 @@ class SessionTests(WindowTestCase):
         self.assertTrue(first.isExpanded())
         self.assertIs(w.selected(), self.space)
 
+    def test_topics_start_expanded_and_other_titles_only_toggle_their_sessions(self):
+        w = self.w
+        tree = w.space_list
+        current = tree.currentItem()
+        w.composer.setPlainText("未发送的问题")
+        for name in ("另一课题", "第三课题"):
+            w.spaces.append(dict(id=name, name=name, sources=[], runs=[]))
+            w.add_space_item(name)
+        self.app.processEvents()
+        self.assertTrue(all(tree.topLevelItem(i).isExpanded() for i in range(3)))
+        topic = tree.topLevelItem(1)
+        for expanded in (False, True):
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=tree.visualItemRect(topic).center())
+            w.refresh_sessions()
+            self.assertEqual(topic.isExpanded(), expanded)
+            self.assertTrue(tree.topLevelItem(2).isExpanded())
+            self.assertIs(tree.currentItem(), current)
+            self.assertEqual(w.composer.toPlainText(), "未发送的问题")
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=tree.visualItemRect(topic.child(0)).center())
+        self.assertIs(tree.currentItem(), topic.child(0))
+
     def test_topic_arrow_and_title_preserve_active_session(self):
         w = self.w
         self.create("ignored")
@@ -316,8 +429,11 @@ class SessionTests(WindowTestCase):
         w.composer.setPlainText("草稿")
         point = tree.visualItemRect(topic).center()
         QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.assertFalse(topic.isExpanded())
         self.assertIs(tree.currentItem(), current)
         self.assertTrue(current.isSelected())
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.assertTrue(topic.isExpanded())
         arrow = QPoint(tree.indentation() // 2, point.y())
         QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=arrow)
         self.assertFalse(topic.isExpanded())
@@ -373,6 +489,88 @@ class SessionTests(WindowTestCase):
             dialog.return_value.clickedButton.return_value = confirm
             self.w.clear_analysis(self.space)
         self.assertEqual([s["name"] for s in self.space["sessions"]], ["新会话", "自定义"])
+
+    def test_revisit_reuses_finished_turns_without_rebuilding_topic_or_replaying_history(self):
+        w = self.w
+        tree = w.space_list
+        first = tree.currentItem()
+        run = self.submit("第一条问题", self.chat)
+        row, reply, *_ = w.turn_rows[run["id"]]
+        w.composer.setPlainText("草稿一")
+        self.create("第二个会话")
+        second = tree.currentItem()
+        other = self.submit("第二条问题", self.chat)
+        w.composer.setPlainText("草稿二")
+        self.assertTrue(row.isHidden())
+        self.assertEqual(w.turn_layout.indexOf(row), -1)
+        with patch.object(w.knowledge, "bind") as bind, patch.object(w, "refresh_sessions") as refresh, \
+                patch.object(w, "render_answer_layout") as layout:
+            for _ in range(3):
+                tree.setCurrentItem(first)
+                self.assertIs(w.turn_rows[run["id"]][0], row)
+                self.assertEqual(w.composer.toPlainText(), "草稿一")
+                self.assertEqual(w.detail_run[0]["id"], run["id"])
+                tree.setCurrentItem(second)
+                self.assertEqual(set(w.turn_rows), {other["id"]})
+                self.assertEqual(w.composer.toPlainText(), "草稿二")
+            bind.assert_not_called()
+            refresh.assert_not_called()
+            layout.assert_not_called()
+        run["answer"] = "修订后的结论"
+        tree.setCurrentItem(first)
+        self.app.processEvents()
+        self.assertIn("修订后的结论", reply.text())
+        self.assertTrue(row.isVisible())
+        self.assertEqual(w.turn_layout.count(), 2)  # one row plus stretch
+
+    def test_cached_turns_are_bounded_and_released_on_deletion(self):
+        w = self.w
+        w.RECENT_TURN_LIMIT = 1
+        tree = w.space_list
+        old = self.submit("旧问题", self.chat)
+        self.create("第二个会话")
+        second = tree.currentItem()
+        kept = self.submit("另一个问题", self.chat)
+        self.create("第三个会话")
+        self.assertEqual([k[-1] for k in w._recent_turns], [kept["id"]])
+        self.assertNotIn(old["id"], w.turn_rows)
+        self.delete_from_menu(second)
+        self.assertFalse(w._recent_turns)
+        self.assertNotIn(kept["id"], w.turn_rows)
+
+    def test_background_turn_is_not_parked_with_an_obsolete_progress_view(self):
+        w = self.w
+        first = w.space_list.currentItem()
+        row, *_ = self.start_pending_turn()
+        run = w.active[1]
+        self.create("新会话")
+        self.assertFalse(w._recent_turns)
+        w.on_event("done", ("已完成", "后台任务已完成"))
+        w.space_list.setCurrentItem(first)
+        finished, reply, *_ = w.turn_rows[run["id"]]
+        self.assertIsNot(finished, row)
+        self.assertIn("后台任务已完成", reply.text())
+        self.assertEqual(w.detail_run[0]["id"], run["id"])
+
+    def test_full_screen_report_defers_previous_turn_until_the_reader_scrolls(self):
+        w = self.w
+        tree = w.space_list
+        first = tree.currentItem()
+        for i in range(2):
+            self.space["runs"].append(dict(id=str(i), session_id=w.visible_session, question=f"问题 {i}",
+                                           answer="## 研究结果\n\n" + "逐项核对结论与证据。\n\n" * 48,
+                                           status="已完成", workflow={"mode": "research"}, trace=[], evidence=[]))
+        self.create("新的会话")
+        tree.setCurrentItem(first)
+        self.app.processEvents()
+        bar = w.discussion_space.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertEqual(set(w.turn_rows), {"1"})
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+        QTest.qWait(50)
+        self.assertEqual(set(w.turn_rows), {"0", "1"})
+        self.assertEqual(w.turn_layout.itemAt(0).widget(), w.turn_rows["0"][0])
 
     def test_open_session_shows_latest_turn_before_loading_older_messages(self):
         w = self.w
@@ -1057,6 +1255,23 @@ class SessionTests(WindowTestCase):
         self.assertEqual(new["parent"], old["id"])
         self.assertEqual(new["question"], old["question"])
         self.assertEqual(new["epoch"], 2)
+
+    def test_navigation_only_persists_selection_and_rolls_back_on_error(self):
+        w = self.w
+        self.create("第二个会话")
+        tree = w.space_list
+        topic = tree.topLevelItem(tree.currentRow())
+        with patch.object(w.store, "save") as save, patch.object(w, "sync_notebook") as sync:
+            tree.setCurrentItem(topic.child(0))
+            save.assert_not_called()
+            sync.assert_not_called()
+        self.assertEqual(w.visible_session, "default")
+        self.assertEqual(w.store.load()[-1]["session_id"], "default")
+        with patch.object(w.store, "save_selection", side_effect=OSError):
+            tree.setCurrentItem(topic.child(1))
+        self.assertIs(tree.currentItem(), topic.child(0))
+        self.assertEqual(self.space["session_id"], w.visible_session)
+        self.assertEqual(w.visible_session, "default")
 
     def test_failed_session_save_rolls_back(self):
         with patch.object(self.w, "save", return_value=False):

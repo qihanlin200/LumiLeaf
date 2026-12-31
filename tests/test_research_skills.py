@@ -52,6 +52,16 @@ class ResearchSkillTests(unittest.TestCase):
             self.assertEqual(state["mode"], "research" if enabled else "lookup")
             self.assertEqual(bool(state["presentation_skill"]), enabled)
 
+    def test_search_request_with_local_database_preserves_both_sources(self):
+        question = "采用深度搜索，并且结合本地数据库，如何实现Agent记忆自进化？"
+        sources = [dict(id="local", title="Agent", kind="text", text="Agent 记忆自进化")]
+        run = prepare_run({"id": "space"}, sources, question, {}, policy={"tools": ["library", "crossref"]})
+        state = {}
+        result = intent_node(None, run=run, state=state, publish=lambda *_: None, emit=lambda *_: None,
+                             call=lambda *_: '{"source":"web","purpose":"apply"}', sources=sources)
+        self.assertEqual(result["route"], "skill")
+        self.assertEqual((state["mode"], state["source"]), ("research", "mixed"))
+
     def classify(self, question, decision, sources=(), *, academic=False, history=""):
         state = {"phase": "规划", "tasks": []}
         events = []

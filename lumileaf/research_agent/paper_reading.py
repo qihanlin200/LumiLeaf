@@ -23,6 +23,8 @@ VOCABULARY = {
     "检索": "retrieval", "对照": "ablation", "代价": "cost", "评估": "evaluation",
     "技能": "skill", "基准": "benchmark", "表格": "table", "失败": "failure",
     "复现": "reproducibility", "设置": "setup", "设计": "design",
+    "负迁移": "negative transfer", "经验池": "experience pool", "分母": "denominator",
+    "失败率": "failure rate", "成功率": "success rate", "占比": "proportion",
 }
 OBJECTS = {
     "table": r"(?:table|表)\s*[\dA-Z]",

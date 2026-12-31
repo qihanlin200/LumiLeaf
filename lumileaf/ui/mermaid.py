@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QImage
-from PySide6.QtWebEngineCore import QWebEnginePage
+from .webengine import webengine_available
 
 
 class MermaidRenderer(QObject):
@@ -13,12 +13,17 @@ class MermaidRenderer(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._page = QWebEnginePage(self)
-        self._page.loadFinished.connect(self._loaded)
+        self._page = None
         self._queue = []
         self._active = None
         self._loaded_ok = None
         self._polls = 0
+        if not webengine_available():
+            self._loaded_ok = False
+            return
+        from PySide6.QtWebEngineCore import QWebEnginePage
+        self._page = QWebEnginePage(self)
+        self._page.loadFinished.connect(self._loaded)
         self._page.load(QUrl.fromLocalFile(str(
             Path(__file__).resolve().parent.parent / 'assets' / 'mermaid-render.html')))
 

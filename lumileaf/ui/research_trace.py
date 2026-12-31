@@ -8,9 +8,24 @@ from PySide6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from lumileaf.ui.elided_label import ElidedLabel
 from lumileaf.ui.research_branch import SHARINGAN_ASSETS, TraceBlock, paint_sharingan
 from lumileaf.ui.theme import current_theme, theme_color
 from lumileaf.ui.work_rail import menu_symbol_icon
+
+
+def memory_summary(stage, details, recalled=None):
+    """Use the recorded event's own locations, including for reopened reports."""
+    if stage == "课题记忆":
+        count = len(re.findall(r"#\d+\s+p\.\d+", details))
+        return f"原文定位 {count} 处" if count else "已读取"
+    if stage != "记忆召回":
+        return ""
+    # Count entries, not distinct sources. Older traces only have the labels.
+    count = len(recalled or ())
+    if not count and "（" in details and details.endswith("）"):
+        count = details.count("）、") + 1
+    return f"{count} 条" if count else "已召回"
 
 
 def text(value, style="", wrap=False):
@@ -193,7 +208,7 @@ class ResearchTrace(QWidget):
         self.snapshot = None
         self.rows = []
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(9)
         self.header = TraceBreathingFrame()
         self.header.setObjectName("TraceRunHeader")
@@ -202,10 +217,11 @@ class ResearchTrace(QWidget):
         self.run_icon = TracePulse()
         self.run_icon.animation_frame.connect(self.update_active_marker)
         row.addWidget(self.run_icon)
-        self.run_label = text("", "TraceTitle")
-        row.addWidget(self.run_label)
+        self.run_label = ElidedLabel()
+        self.run_label.setObjectName("TraceTitle")
+        row.addWidget(self.run_label, 1)
         self.run_status = text("", "TraceStatus")
-        row.addWidget(self.run_status, 1)
+        row.addWidget(self.run_status)
         self.elapsed = text("", "TraceDuration")
         row.addWidget(self.elapsed)
         self.info = TraceIcon("info", 16)
@@ -348,6 +364,12 @@ class ResearchTrace(QWidget):
         self.following = False
         self.follow_timer.stop()
         self.jump.stop()
+
+    def reveal_event(self, index):
+        # Align the start even when the expanded details exceed the viewport.
+        self.pause_following()
+        self.anchor = (None, index, 8)
+        self.restore_timer.start(0)
 
     def pin(self, widget, index=None):
         """Keep a clicked header or event at its viewport position across Qt relayout."""
@@ -520,7 +542,7 @@ class ResearchTrace(QWidget):
                 self.restore_timer.start(0)
 
     def show_events(self, label, status, events, started="", ended="", *, layers=(), owners=None,
-                    run_id=None, totals=None, time_order=None):
+                    run_id=None, totals=None, time_order=None, recall_text=None):
         owners = owners or {}
         identifier = run_id or label
         if identifier != self.path_run:
@@ -575,8 +597,8 @@ class ResearchTrace(QWidget):
         self.header.setVisible(bool(label))
         self.export.setVisible(bool(label))
         self.empty.setVisible(not events)
-        self.run_label.setText(label)
-        self.run_status.setText("· " + status)
+        self.run_label.set_full_text(label)
+        self.run_status.setText(status)
         self.run_icon.running = status == "运行中"
         self.run_icon.sync_movie()
         if self.header.running != self.run_icon.running:
@@ -624,7 +646,8 @@ class ResearchTrace(QWidget):
                     self.style_tile(self.rows[index].tile, event)
                     self.rows[index].tile.update()
                 continue
-            row = self.event_row(index, event, first=index == 0, last=last, inline=inline)
+            row = self.event_row(index, event, first=index == 0, last=last, inline=inline,
+                                 recall_text=recall_text)
             new_rows.append(row)
             # Inline rows live under their owner even when collapsed. Avoid
             # reparenting an entire branch during the next graph transition.
@@ -692,8 +715,9 @@ class ResearchTrace(QWidget):
             tile.style().polish(tile)
             tile.update()
 
-    def event_row(self, index, event, *, first, last, inline=False):
+    def event_row(self, index, event, *, first, last, inline=False, recall_text=None):
         stage, timestamp, elapsed, details, expanded, symbol = event[:6]
+        event_name = stage.rsplit(" · ", 1)[-1]
         usage = event[6] if len(event) >= 9 else {}
         row = QWidget()
         row.inline = inline
@@ -731,7 +755,9 @@ class ResearchTrace(QWidget):
         summary = QHBoxLayout()
         summary.setSpacing(5)
         summary.addSpacing(22 if inline else 24)
-        excerpt = details if len(details) <= 92 else details[:92] + "…"
+        excerpt = memory_summary(event_name, details) or (details if len(details) <= 92 else details[:92] + "…")
+        if event_name == "外部检索汇总":
+            excerpt, _, details = details.partition("\n")
         description = text(excerpt, "TraceMuted", True)
         description.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         summary.addWidget(description, 1)
@@ -786,7 +812,11 @@ class ResearchTrace(QWidget):
                 model_detail.clicked.connect(lambda checked=False, i=index: self.model_requested.emit(i))
                 outer.addWidget(model_detail, 0, Qt.AlignmentFlag.AlignLeft)
             else:
-                outer.addWidget(text("事件摘要", "TraceTitle"))
+                heading = {"记忆召回": "召回明细", "课题记忆": "课题记忆明细",
+                           "外部检索汇总": "检索与引用明细"}.get(event_name, "事件摘要")
+                outer.addWidget(text(heading, "TraceTitle"))
+            if event_name == "记忆召回" and recall_text:
+                details = recall_text(index, details)
             outer.addWidget(text(details or stage, "TraceMuted", True))
         for child in tile.findChildren(QWidget):
             if not isinstance(child, QPushButton):

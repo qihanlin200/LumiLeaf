@@ -11,6 +11,7 @@ from lumileaf.services.retrieval import CITATION
 from lumileaf.ui.theme import ACCENT, current_theme, document_stylesheet, theme_color
 from lumileaf.ui.typography import current_family, font_pixels, scale_stylesheet
 from lumileaf.ui.math_render import TOKENS, markdown_html, render_formula
+from lumileaf.ui.webengine import webengine_available
 
 # MathText imports/font discovery and rasterization must not block Qt's event loop.
 # One worker also serializes matplotlib's process-wide rendering state.
@@ -402,6 +403,8 @@ class MarkdownBrowser(QTextBrowser):
         def direct_formula(source, *, max_width=None):
             return render_formula(source, math_font_px, max_width)
         def cached_mermaid(source):
+            if not webengine_available():
+                return None  # Show the original fence without queuing a browser render.
             key = hashlib.sha256((source + repr(mermaid_style)).encode()).hexdigest()
             if key not in self._mermaid_images:
                 if key not in self._mermaid_pending:

@@ -4,6 +4,26 @@
 
 如需测 LumiLeaf 自身的完整研究流程，请看 [LumiLeaf 原生评测](../../../docs/research_agent/持续评测.md#6-lumileaf-原生研究与-context50)。可直接复用本页 prepare 生成的批次。
 
+## 对已有的 LumiLeaf 与端砚报告做五维复评
+
+在项目根目录用项目虚拟环境运行 `quality`。输入为带有端砚原始回执、论文和 LumiLeaf 原生批次的目录。默认从批次内的 `lumileaf` 读取原生答案。`--replace` 可重复使用，每项只替换对应题的 LumiLeaf 批次。原始报告和旧分数保持不变。
+
+```sh
+# 离线检查批次、原稿、论文和配对情况
+.venv/bin/python -B -m scripts.research_eval.context50.quality build/context50-ll-du-ten --replace J1=build/context50-j1-support --out build/context50-quality-v2 --check
+# 默认从已有的评审回执离线汇总
+.venv/bin/python -B -m scripts.research_eval.context50.quality build/context50-ll-du-ten --replace J1=build/context50-j1-support --out build/context50-quality-v2
+```
+
+首次获取评审回执需要在第二条命令后显式添加 `--judge`，会使用当前配置的 deepseek-flash 模型额度。每题两次请求，每次同时评价两份报告，10 题共 20 次。默认并发 3，可用 `--workers` 调整为 1 到 4。保存启动记录和原始回执，对输入和回执校验哈希。已完成的请求直接复用，启动后缺失回执的请求不会自动重发。若换题、改稿或改提示词，请用新目录。回执不全或两轮模型配置不一致时不发布总分。
+
+两轮交换匿名报告的位置。每轮使用同一题目、四个任务要点、双方引用页和题库参考页的文本并集。统一引用格式，允许等价实现。每个任务要点给 0 至 4 分，其余各维给 0 至 10 分，统一换算为百分制。任务完成度占 30%，事实准确性占 25%，引用与证据支持度占 20%，推理与逻辑一致性占 15%，可读性与可操作性占 10%。每题取两轮均分，各题等权。旧关键词与参考页覆盖分仅作诊断。
+
+`index.html` 可离线切换指标、展开报告和查看两轮依据。保留原批次目录以便跳转到原稿和 PDF。`report.md`、`results.csv`、`claims.csv`、`report.json` 分别提供文字版、逐题分数、主张核查和完整汇总。未能定位核对页的支持或矛盾判断标为待核并保留原判。重点主张抽查无法替代逐句人工核验。换序有助于观察位置偏差，同模型两轮仍可能共享偏差。生成开销取自原运行记录，缓存命中率按输入 Token 加权，另列评审消耗。
+
+复评单题时可用 `--ids H5` 并指定独立输出目录。只核对选中题目的两份交付，不会触发其他题目的评审。
+例如 `.venv/bin/python -B -m scripts.research_eval.context50.quality build/context50-ll-du-ten --ids H5 --replace H5=build/context50-h5-ratio --out build/context50-h5-quality` 可离线汇总已取得的两轮回执。
+
 ## 评什么
 
 | 组 | 目标 | 重点错误 |

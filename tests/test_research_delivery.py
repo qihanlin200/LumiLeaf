@@ -64,9 +64,30 @@ class DeliveryTests(TestCase):
         self.assertEqual(self.run_turn(run, [], [parts])[0], "等待补充")
         self.assertEqual(run["workflow"]["ask_user"]["options"], ["甲", "乙"])
         self.assertNotIn("chunk", [k for k, v in self.events])
-        invalid = prepare_run(dict(id="p"), [], "换一个", self.config)
-        self.assertEqual(self.run_turn(invalid, [], [['@ACT {"action":"research"} trailing']])[0], "失败")
-        self.assertNotIn("chunk", [k for k, v in self.events])
+        for instruction in ('@ACT {"action":"research"} trailing',
+                            '@ACT research {"action":"lookup"}',
+                            '@ACT lookup {"action":"lookup"} trailing',
+                            '@ACT research {"action":"research"',
+                            '@ACT research {"subject":"ACE"}'):
+            with self.subTest(instruction=instruction):
+                invalid = prepare_run(dict(id="p"), [], "换一个", self.config)
+                before = len(self.calls)
+                status, message = self.run_turn(invalid, [], [[instruction]])
+                self.assertEqual(status, "失败")
+                self.assertIn("指令格式", message)
+                self.assertEqual(len(self.calls), before + 1)
+                self.assertNotIn("chunk", [k for k, v in self.events])
+
+    def test_matching_repeated_action_cannot_grant_external_search(self):
+        run = prepare_run(dict(id="p"), [self.source], "核对 ACE 原文", self.config)
+        parts = [" @", "ACT loo", "kup ", '{"action":"lookup","subject":"ACE","web_search":true}']
+        with patch("lumileaf.research_agent.workflow.retrieve_web_evidence") as web:
+            result = self.run_turn(run, [self.source], [parts, ['{"source":"mixed"}'], ["反馈【E1】"]])
+        self.assertEqual(result, ("已完成", "反馈【E1】"))
+        self.assertFalse(run["academic"] or run["paper_search"] or run["web_search"])
+        self.assertEqual(len(self.calls), 3)
+        self.assertNotIn("@ACT", "".join(v for k, v in self.events if k == "chunk"))
+        web.assert_not_called()
 
     def test_lookup_freezes_versions_before_reading(self):
         sources = [self.source]

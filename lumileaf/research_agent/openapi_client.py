@@ -206,7 +206,7 @@ def _retrieve_one(request, run, capabilities, limit, send):
         limit.before_dispatch()
         limit.allowance.charge("searches", channel=entry.id)
         send("trace", f"调用工具 · GET · {entry.name} · {urlsplit(entry.address).hostname}")
-        result = invoke(entry, values, limit.before_dispatch)
+        result = limit.allowance.observe_search(entry.id, invoke, entry, values, limit.before_dispatch)
         send("trace", f"工具结果 · {entry.name} · 返回 {len(result['text'])} 字符")
         return [dict(id=entry.id + "-" + content_id(values), kind="web", level="接口返回",
                      title=entry.name, url=result["url"], text=result["text"], tool=entry.id)]

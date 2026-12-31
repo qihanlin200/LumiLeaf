@@ -20,6 +20,18 @@ class GoalMappingError(ReviewFormatError):
         self.goal = goal
 
 
+class BlockMappingError(GoalMappingError):
+    """An explicit paragraph field is malformed, not a lack of evidence."""
+
+
+class SourceMappingError(GoalMappingError):
+    """A goal's mapped paragraphs have no primary reference."""
+
+    def __init__(self, goals):
+        super().__init__(goals[0], "目标 " + "、".join(map(str, goals)) + " 缺少原文依据。")
+        self.goals = goals
+
+
 def block_number(value):
     """Decode only in a paragraph field. Never coerce evidence or issue IDs."""
     if type(value) is int:
@@ -165,7 +177,7 @@ def release(result, goals, blocks, originals, conflicts, *, application=False, r
         if any(not set(d["blocks"]) <= approved for d in closed.values()):
             raise ValueError("核销依据未包含在限定交付段落中。")
 
-    checked = {}
+    checked, unsupported = {}, []
     for item in entries:
         n = item.get("goal") if isinstance(item, dict) else None
         if type(n) is not int or n not in required or n in checked:
@@ -181,9 +193,9 @@ def release(result, goals, blocks, originals, conflicts, *, application=False, r
             try:
                 ids = block_ids(item.get("blocks", []), len(blocks))
             except ReviewFormatError as exc:
-                raise GoalMappingError(n, f"目标 {n} 的{exc}") from exc
+                raise BlockMappingError(n, f"目标 {n} 的{exc}") from exc
             if status == "met" and not ids:
-                raise GoalMappingError(n, f"目标 {n} 缺少对应段落。")
+                raise BlockMappingError(n, f"目标 {n} 缺少对应段落。")
             selected = [i for i in ids if i in approved]
             numbers = list(dict.fromkeys(ref for i in selected for ref in refs[i]))
             if limited and len(selected) < len(ids):
@@ -207,7 +219,7 @@ def release(result, goals, blocks, originals, conflicts, *, application=False, r
                 goal = next(g for g in goals if g["id"] == n)
                 calculation = request_calculation(request, goal, (blocks[i-1] for i in selected))
             if not calculation:
-                raise GoalMappingError(n, f"目标 {n} 缺少原文依据。")
+                unsupported.append(n)
         checked[n] = dict(status={"met": "已满足", "partial": "部分满足", "missing": "缺证"}[status], refs=numbers)
         if calculation:
             checked[n]["request_calculations"] = calculation
@@ -215,6 +227,8 @@ def release(result, goals, blocks, originals, conflicts, *, application=False, r
             checked[n]["blocks"] = [f"B{i}" for i in selected]
     if set(checked) != set(required):
         raise ReviewFormatError("审查遗漏了部分验收目标。")
+    if unsupported:
+        raise SourceMappingError(unsupported)
     text = "\n\n".join(blocks[i-1] for i in sorted(approved))
     cited = set(citations(text))
     accepted = {r for check in checked.values() for r in check["refs"]}

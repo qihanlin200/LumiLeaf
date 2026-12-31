@@ -4,6 +4,12 @@
 
 打包脚本为根目录的 `build-macos.command` 和 `build-windows.bat`。Windows 脚本创建构建环境、安装 `requirements-build.txt`、运行打包程序和离屏冒烟检查，最后生成便携 ZIP。
 
+## 沙箱内运行
+
+macOS 上的 Codex Seatbelt 和应用沙箱可能在创建 Qt WebEngine 页面时直接终止进程。LumiLeaf 检测到这些环境后会自动使用 Qt 原生报告预览。其他受限环境可在启动前设置环境变量 `LUMILEAF_DISABLE_WEBENGINE=1`。无需关闭 Chromium 的沙箱。
+
+静态预览与 PDF 保留正文、表格和引用，Mermaid 显示源文。导出 HTML 后可在支持 JavaScript 的浏览器中查看交互图表。需要网页脚本的论文下载会提示改用外部浏览器。
+
 ## 重启已有实例
 
 启动脚本通过 Python 入口统一执行：识别同一工程目录中以 `python -m lumileaf` 启动的旧进程，先请求终止，3 秒未退出再强制结束，确认退出后启动新窗口。不会按 Python 进程名批量结束其他程序。同时启动的重复请求由启动锁拦截。macOS 收到终止信号时尝试保存笔记；Windows 终止和超时强杀无法保证保存尚未落盘的内容，后台 AI 请求可能被中断。升级前启动的旧版本未包含保存信号处理，只能保留已自动保存内容。新增 psutil 依赖，旧环境先重跑安装脚本。

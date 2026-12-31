@@ -12,6 +12,8 @@ from .context_capacity import optional_room
 from .mindmap import mindmap_request
 from .memory import history_sources, project_leads, validate_history, versions
 from .notebook import activate, match_records
+from .search_intent import requests_deep_search
+from .search_provenance import asks_about_search, previous_search
 from .storage import content_id, ensure_session, format_history, identify_evidence, session_memory
 from .policy import resolve, permitted_sources, PAPER_MCP, WEB_MCP
 from .workflow import execute
@@ -54,6 +56,27 @@ def resume_policy(old):
     return dict(policy, skills=sorted(skills))
 
 
+def turn_request(question, requested_skills=(), *, old=None, restart_node=None):
+    """Resolve the same requested channels before desktop authorization and run preparation."""
+    if old:
+        requested = [*old.get("requested_modes", ()), *old.get("requested_skills", ())]
+        paper = old.get("paper_search", old.get("academic", False))
+        web = old.get("web_search", False)
+        # Retry an early routing failure using the original question. Never widen an
+        # existing search grant or change the scope of a resumed plan.
+        if (restart_node or old.get("status") != "失败" or (old.get("workflow") or {}).get("tasks")
+                or "deep_search" in requested or old.get("deep_search_enabled") or paper or web):
+            return requested, paper, web
+        question = old["question"]
+    else:
+        requested = list(requested_skills)
+    if (not {"library_qa", "deep_search", "mindmap"}.intersection(requested)
+            and requests_deep_search(question) and mindmap_request(question) is None):
+        requested.append("deep_search")
+    deep = "deep_search" in requested
+    return requested, deep, deep
+
+
 def prepare_run(space, sources, question, config, *, old=None, history=None,
                 paper_search=False, web_search=False, engine="bing", policy=None, turn_policy=None,
                 preferences="", force_research=False, defer_versions=False, capability_version=None,
@@ -67,9 +90,9 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     policy = resolve({} if policy is None else policy, space.get("research_policy", {}),
                      {} if turn_policy is None else turn_policy, previous)
     sources = permitted_sources(sources, policy)
+    requested_skills, paper, web = turn_request(question, requested_skills, old=old, restart_node=restart_node)
     if old:
         force_research = old.get("force_research", False)
-        requested_skills = [*old.get("requested_modes", ()), *old.get("requested_skills", ())]
         mention_text = old.get("mention_text", "")
     if requested_skills and not set(requested_skills).issubset(policy.get("skills", requested_skills)):
         raise ValueError("指定技能已停用或超出当前权限，请重新选择。")
@@ -78,8 +101,7 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     requested_skills = [name for name in requested_skills if name not in TURN_MODES]
     force_research = force_research or "research_mode" in modes
     if "deep_search" in modes:
-        paper_search = old.get("paper_search", False) if old else True
-        web_search = old.get("web_search", False) if old else True
+        paper_search, web_search = paper, web
     deep_search_enabled = bool(paper_search or web_search)
     paper_search = paper_search and bool((PAPER_MCP | {"crossref"}).intersection(policy["tools"]))
     web_search = web_search and bool((WEB_MCP | {"web", "openapi"}).intersection(policy["tools"]))
@@ -120,11 +142,17 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
         scope["epochs"] = {s["id"]: epochs[s["id"]] for s in sources if s["id"] in epochs}
     conversation, memory, bindings, leads = [], "", [], []
     candidates = []
+    search_record = None
     if material:
         history = ""
     if history is None:
         runs = space.get("runs", [])
         end = next((i for i, item in enumerate(runs) if old and item["id"] == old["id"]), len(runs))
+        if (material is None and not (force_research or modes or requested_skills or deep_search_enabled)
+                and asks_about_search(question)):
+            search_record = previous_search(space, runs[:end], {s["id"] for s in sources})
+            history = ""
+    if history is None:
         memory = session_memory(space) if material is None else ""
         allowed = {s["id"] for s in sources}
         conversation = recent_messages(space, runs[:end], allowed, bindings=bindings, budget=optional_room(config, question, history=True),
@@ -148,6 +176,9 @@ def prepare_run(space, sources, question, config, *, old=None, history=None,
     scope["context"] = content_id([session_id, history, preferences])
     context = dict(scope=scope, conversation=conversation, history=history, memory=memory,
                    session_id=session_id, preferences=preferences)
+    if search_record is not None:
+        context["_search_record"] = search_record
+        scope["history_sources"] = sorted(search_record.get("versions", {}))
     if "research_mode" not in allowed_modes:
         context["research_disabled"] = True
     if requested_skills or modes:
@@ -281,6 +312,8 @@ def execute_run(run, sources, config, key, theme, limit, emit, *, include_model_
         limit.current_scope = current_scope
     try:
         pending = run.pop("_pending_recall", [])
+        if "_search_record" in run:
+            freeze_versions()
         if (pending or run.get("history_versions")) and (
                 run.get("requested_modes") or run.get("requested_skills") or run.get("force_research")
                 or not is_catalog_question(run["question"])):

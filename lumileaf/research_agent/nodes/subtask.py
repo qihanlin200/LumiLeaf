@@ -65,12 +65,14 @@ def investigate(cursor, task, run, limit, emit, evidence, sources, model_config,
     owner = task.get("domain")
     if owner in run.get("domain_briefs", {}):
         brief = "\n".join([run.get("branch_base", ""), run["domain_briefs"][owner]])
+    deep = "deep_search" in run.get("requested_modes", ())
+    external_query = task.get("external_query") or task.get("academic_query")
     local = dict(run, original_question=run.get("question", ""), question=task["question"],
                  query=task["query"], history="",
                  reads=task.get("reads", []), role=role, inherited=len(inherited),
                  reading_notes=checkpoint.get("reading_notes", []),
                  skill_prompt=brief,
-                 academic_query=task.get("external_query") or task.get("academic_query", ""),
+                 academic_query=external_query or (run["question"] if deep else ""),
                  plan=checkpoint.get("draft", plan),
                  evidence=checkpoint.get("evidence", inherited), scanned=checkpoint.get("scanned", 0),
                  academic=run.get("academic") and (task.get("web") or (not explicit and cursor == 0 and not task.get("parallel"))),
@@ -105,7 +107,7 @@ def investigate(cursor, task, run, limit, emit, evidence, sources, model_config,
         return "已完成", "", entries
 
     def draft(entries):
-        if run.get("search_source") in ("web", "academic") or not any(
+        if deep or run.get("search_source") in ("web", "academic") or not any(
                 entry.get("level") == "原文" for entry in entries):
             # This check can only cancel an optional lookup when originals exist.
             return

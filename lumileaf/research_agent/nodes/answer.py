@@ -1,4 +1,5 @@
 """Research graph node: answer."""
+from lumileaf.services.academic_writing import ACADEMIC_WRITING
 from ..conversation import dialogue
 from .. import model_fallback
 from ..operations import CITATION, answer_question
@@ -23,9 +24,10 @@ def answer_node(_, *, run, state, publish, sources, model_config, key, theme, li
             "讨论时给具体判断和理由，教学时可结合例子分步解释。用户质疑时重新检查自己的说法。"
             "有合理理解就直接回答，必要时简短说明假设。确实无法继续时只问一个关键问题。"
             "本轮是对话，没有调用检索或执行工具。不要编造引用、执行记录或已完成的操作。"
+            "本轮未检索不代表上轮未检索。没有上轮调用记录时，明确说无法确认，不推测原因。"
             "区分会话记录、一般知识和推测。解释研究状态时依据记录，未发布的研究不能当成已核实结论，"
             "不要把核验比例直接当成未发布原因。信息不足时指出具体缺口。"
-            + run.get("skill_prompt", ""))
+            + ACADEMIC_WRITING + run.get("skill_prompt", ""))
         answer = call(system, dialogue(run, run["question"]), lambda text: emit("chunk", text))
         if not answer.strip():
             return {"result": ("失败", "模型未返回对话内容，请重试。")}

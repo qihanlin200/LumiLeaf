@@ -1,6 +1,7 @@
 """Synthesize only from evidence visible to the final call."""
 import json
 
+from lumileaf.services.academic_writing import definitions
 from ..delivery import guidance, measurement_scope, purpose, purpose_prompt
 from ..citation_format import (CITATION_RULE, UNVERIFIED, normalize_page_citations, pdf_page,
                                requests_pages, supply_pdf_pages)
@@ -13,14 +14,16 @@ from lumileaf.services.analysis import ModelContextLimitError
 from lumileaf.services.lazy import httpx
 from ..policy import Exhausted
 from ..decisions import fits
-from ..materials import render_passage
+from ..materials import render_passage, external_passages
+from ..search_provenance import check_search_disclosure, search_note
 from ..review_protocol import encode
 from ..presentation import report_composition, visual_writing_guide, REPORT_VOICE
 from ..evidence_context import local_batch, citations, evidence_view, findings, quality_text, visible_citations
 from ..revisions import (PATCH_INSTRUCTION, block_errors, collect_edits, edit_blocks, open_issues, patch_context,
                          patch_draft, split_blocks)
 from ..review_materials import review_plan, review_sources, ReviewSpaceError
-from ..evidence_context import level
+from ..evidence_context import evidence_glossary, level
+from ..ratio_evidence import GUIDE, core_refs
 from .review import finish_revision, revision_stamp, withhold
 
 
@@ -324,6 +327,7 @@ def _summarize(run, state, evidence, publish, emit, call, model_config, limit):
         "优先响应用户最新重点。将 required=true 的问题融入论述，不照搬成问答或分节目录。已推翻的旧发现不能当结论。"
         "按用户行动或理解顺序组织，跨来源提炼一个连贯判断。除非原话要求，不列逐篇摘要、证据清单、审核统计或执行过程。"
         "用必要引用支撑结论。明确区分论文事实与自行设计的示例，关键风险随建议说明，次要缺口放到末尾。"
+        "从文献机制推导做法或检验条件时，就近写清带引用的依据和推导关系。不要把自拟条件归给原文。"
         "当前工具只读。若用户要求实际运行，单独说明未执行和所需验证条件，提供可操作步骤。"
         "材料不足时说明具体限制和影响，不补造条件。"
         "检索片段覆盖有限，未展开或未命中不能断言原文不存在。"
@@ -337,11 +341,16 @@ def _summarize(run, state, evidence, publish, emit, call, model_config, limit):
           "数值题用紧凑表格给原值和计算过程，随后交代边界；比较题给取舍、关键证据与尚不能判断的部分；"
           "方案题用一个贯穿实例展示输入、操作、异常与可验证的结果。每个要点讲透一次即可，不另写扩展教程。")
 
+    system += search_note(state, evidence, requested=run.get("deep_search_enabled"))
+
     def prepare(room):
         body, view = evidence_view(state, evidence, emit, first=first, budget=room, byte_limit=True)
         visible = set(view["visible"])
         view["by_goal"] = visible_materials(groups, visible)
         context = writing_context(state, run, visible, view=view) + "\n" + visible_citations(notes, visible)
+        anchors = [f"E{n}" for n in core_refs(evidence) if n in visible]
+        if anchors:
+            context += "\n" + GUIDE + " 优先对照候选原文 " + "、".join(anchors)
         if groups:
             context += "\n按目标归并的材料（sources 每组为同一来源的原文编号）：" + json.dumps(
                 view["by_goal"], ensure_ascii=False, separators=(",", ":"))
@@ -394,28 +403,35 @@ def _summarize(run, state, evidence, publish, emit, call, model_config, limit):
                       + encode(chapter) + "\n原文区：\n" + body + ending)
             if byte_size(system + prompt) > capacity:
                 break
-            jobs.append((prompt, refs))
+            jobs.append((prompt, refs, piece))
             seen_refs.update(refs)
         # An incomplete outline must not displace priority claims or counterevidence.
         protected, _ = review_sources(state, evidence, [])
-        if len(jobs) != len(outline) or not seen_refs.issuperset([*first, *protected]):
+        queries = " ".join(t["external_query"] for t in tasks if t.get("external_query"))
+        external = external_passages(evidence, queries or run.get("question", ""))
+        if len(jobs) != len(outline) or not seen_refs.issuperset([*first, *protected, *external]):
             jobs = []
     if jobs:
         paragraphs = []
-        for i, (prompt, refs) in enumerate(jobs, 1):
+        expanded = set()
+        for i, (prompt, refs, piece) in enumerate(jobs, 1):
             emit("trace", f"分节成文 · {i}/{len(jobs)} · 合并后统一审核")
+            prompt = evidence_glossary(evidence, piece, room=capacity - byte_size(system + prompt),
+                                       expanded=expanded) + prompt
             text = call(system, prompt, progress)
             if not text.strip() or not refs.issuperset(citations(text)):
                 return withhold(state, publish, emit, f"第 {i} 节缺少正文或引用了未展开材料。")
             paragraphs.append(text.strip())
+            expanded.update(definitions(text))
         summary = "\n\n".join(paragraphs)
         view = dict(visible=sorted(seen_refs), skipped=sorted(set(range(1, len(evidence)+1))-seen_refs),
                     by_goal=visible_materials(groups, seen_refs), outline_applied=True, chapters=len(jobs))
     else:
         summary, view = request_with_evidence(model_config, prepare, lambda s, p: call(s, p, progress),
-                                              emit, suffix=ending, stage="writing",
+                                              emit, suffix=ending, stage="writing", term_sources=evidence,
                                               originals=evidence if state.get("combined_reading")
                                               and not audit and not rewrite else None)
+    summary = check_search_disclosure(summary, state, emit)
     state["writing_view"] = dict(view)
     if "synthesis" in view:
         receipt = view["synthesis"]

@@ -19,6 +19,7 @@ from lumileaf.research_agent.service import prepare_run, execute_run
 from lumileaf.research_agent.storage import ResearchStore, session_history
 from lumileaf.research_agent.workflow import execute
 from lumileaf.services.analysis import AnalysisStopped
+from lumileaf.services.academic_writing import ACADEMIC_WRITING, WRITING_REVIEW
 from lumileaf.services.persona import assistant_name
 
 
@@ -80,6 +81,21 @@ class ResearchLoopTests(unittest.TestCase):
         return execute(self.run, self.sources, self.config, "", theme, self.limit,
                        lambda k, v: self.events.append((k, v)), model=self.model, academic=self.external)
 
+    def test_explicit_deep_search_combines_local_evidence_even_when_planner_omits_web(self):
+        question = "采用深度搜索，并且结合本地数据库，如何实现Agent记忆自进化？"
+        self.run = prepare_run(self.space, self.sources, question, self.config,
+                               policy={"tools": ["library", "crossref"]})
+        self.scope = dict(source="library", purpose="apply", skill="library_qa")
+        self.plan["tasks"][0].update(web=False, query="alpha")
+        status, answer = self.execute()
+        self.assertEqual(status, "已完成", answer)
+        self.assertIn("仅定位用户", self.calls[0][0])
+        self.assertEqual(self.run["workflow"]["source"], "mixed")
+        self.assertTrue(self.run["workflow"]["tasks"][0]["web"])
+        self.external.assert_called_once_with(question)
+        self.assertFalse(any("根据本地摘录给出初步判断" in s for s, _ in self.calls))
+        self.assertIn("【E1】", answer)
+
     def test_theme_stops_when_conversation_routes_to_research(self):
         self.assertEqual(self.execute("cat")[0], "已完成")
         self.assertIn(assistant_name("cat"), self.calls[0][0])
@@ -133,6 +149,27 @@ class ResearchLoopTests(unittest.TestCase):
         audit = next(s for s, _ in self.calls if "独立审查最终草稿" in s)
         self.assertIn("只读原问和首段", audit)
         self.assertIn("对照各节正文检查小标题", audit)
+
+    def test_terminology_reaches_branches_draft_single_review_and_edit(self):
+        self.sources[0]["text"] = "alpha uses Agentic Context Engineering (ACE)."
+        self.run = prepare_run(self.space, self.sources, "教我实现 alpha", self.config, paper_search=True)
+        self.drafts = ["使用 ACE（Automatic Code Editing）【E1】。\n\n接入【E1】",
+                       json.dumps(dict(replacements=["使用 ACE（Agentic Context Engineering）【E1】。"]))]
+        self.verdicts = [dict(verdict="REWORK", issues=[
+            dict(block=1, goal=1, reason="缩写全称与原文不符", suggestion="按 E1 更正")])]
+        status, answer = self.execute()
+        self.assertEqual(status, "已完成")
+        self.assertIn("ACE（Agentic Context Engineering）", answer)
+        self.assertNotIn("Automatic Code Editing", answer)
+        for stage in ("你是研究与通用对话助手", "评估关键主张", "综合子任务结果"):
+            system, prompt = next((s, p) for s, p in self.calls if stage in s)
+            self.assertIn(ACADEMIC_WRITING, system)
+            self.assertNotIn("Agentic Context Engineering", system)
+            self.assertIn("E1 · ACE（Agentic Context Engineering）", prompt)
+        self.assertEqual(len(self.audits), 1)
+        self.assertIn("E1 · ACE（Agentic Context Engineering）", self.audits[0]["terminology"])
+        self.assertIn(WRITING_REVIEW, next(s for s, _ in self.calls if "独立审查最终草稿" in s))
+        self.assertIn(ACADEMIC_WRITING, next(s for s, _ in self.calls if "综合子任务后的局部修订" in s))
 
     def test_large_skill_only_reaches_coordinator_with_relevant_reference(self):
         key = "method.creator"
@@ -410,12 +447,12 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertIsNone(validate(self.check, goals, blocks, {1, 2}, [dict(conflict, refs=[2, 3])]))
         self.assertIsNotNone(validate(self.check, goals, blocks, {1, 2}, [conflict]))
 
-    def test_invalid_mapping_does_not_dispatch_another_review(self):
+    def test_invalid_mapping_and_empty_correction_stay_unpublished(self):
         self.check["checks"] = [dict(goal=i, status="met", blocks=[f"E{i}"]) for i in (1, 2)]
         self.assertEqual(self.execute()[0], "未发布")
         self.assertEqual(self.audits[0]["citations"], {"B1": ["E1"], "B2": ["E1"]})
         self.assertNotIn("publication", self.run["workflow"])
-        self.assertFalse(any("仅补正独立审查" in s for s, _ in self.calls))
+        self.assertEqual(sum("仅补正独立审查" in s for s, _ in self.calls), 1)
         self.assertEqual(len(self.audits), 1)
 
     def test_review_form_binds_revisions_and_inputs_without_copying_ids(self):
@@ -432,11 +469,17 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertNotIn("checks", audit)
         self.assertEqual(state["publication"]["verdict"], "REVISED")
 
-    def test_invalid_form_is_rejected_without_metadata_call(self):
+    def test_invalid_form_corrects_only_bad_row_before_publication(self):
         self.check = dict(verdict="PASS", covers_request=True, coverage=[[1], ["E2"]])
-        self.assertEqual(self.execute()[0], "未发布")
-        self.assertFalse(any("仅补正独立审查" in s for s, _ in self.calls))
-        self.assertNotIn("publication", self.run["workflow"])
+        self.repair = dict(coverage=[[2]])
+        expected = self.drafts[0]
+        self.assertEqual(self.execute(), ("已完成", expected))
+        payload, = [json.loads(u) for s, u in self.calls if "仅补正独立审查" in s]
+        self.assertEqual([goal["id"] for goal in payload["goals"]], [2])
+        self.assertNotIn("evidence", payload)
+        audit, = self.run["workflow"]["final_reviews"]
+        self.assertEqual(audit["correction"]["status"], "已通过")
+        self.assertEqual([c["blocks"] for c in audit["checks"]], [["B1"], ["B2"]])
 
     def test_form_conflict_uses_local_id_and_requires_related_sources(self):
         self.evaluations = [dict(claims=[dict(task=1, claim="口径冲突", refs=[1], support="冲突")])]

@@ -78,6 +78,19 @@ class Context18IntentTests(unittest.TestCase):
                 self.assertEqual((state["initial_action"], state["mode"], state["purpose"]),
                                  ("lookup", "research", purpose))
 
+    def test_repeated_action_with_matching_json_still_resolves_scope(self):
+        question = "采用深度搜索，并且结合本地数据库，如何实现Agent记忆自进化？"
+        for action in ("research", "lookup"):
+            with self.subTest(action=action):
+                subject = "Agent 记忆自进化"
+                first = f"@ACT {action} " + json.dumps(dict(action=action, subject=subject), ensure_ascii=False)
+                state, calls = self.route(question, first, dict(source="mixed", purpose="general"))
+                self.assertEqual(state["initial_action"], action)
+                self.assertEqual(state["mode"], action)
+                scope = calls[1][1]
+                self.assertIn(question, scope)
+                self.assertIn(subject, scope)
+
     def test_scope_restatement_does_not_request_clarification(self):
         state, _ = self.route("设计协作流程", "@ACT research", dict(
             source="library", purpose="apply", question="如何为团队设计协作流程？"))

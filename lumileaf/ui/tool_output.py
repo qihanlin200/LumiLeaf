@@ -5,6 +5,8 @@ from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QLabel, QSizePolicy
 
+from .webengine import webengine_available
+
 
 def render_image(parent, result, done):
     if result.get("chart_png"):
@@ -80,6 +82,14 @@ def show_figures(card, evidence):
         title.setText(("流程图" if item.get("diagram") else "实验数据绘图") + " · " + item["title"])
         title.setWordWrap(True)
         layout.addWidget(title)
+        if item.get("diagram") and not webengine_available():
+            source = QLabel()
+            source.setTextFormat(Qt.TextFormat.PlainText)
+            source.setWordWrap(True)
+            source.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            source.setText(item["diagram"])
+            layout.addWidget(source)
+            continue
         image = ToolImage()
         layout.addWidget(image)
         render_image(image, item, image.display)

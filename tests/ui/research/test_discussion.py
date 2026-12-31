@@ -214,6 +214,30 @@ class ResearchSizingTests(WindowTestCase):
         self.assertEqual(thinking.body.verticalScrollBar().value(), 0)
         self.assertGreater(thinking.body.verticalScrollBar().maximum(), 0)
 
+    def test_rich_reply_remeasures_on_content_font_and_width_changes(self):
+        from lumileaf.ui.research import DiscussionReply
+        reply = DiscussionReply()
+        reply.resize(250, 80)
+        reply.setText("<p>回答内容与文献引用</p>" * 15)
+        reply.show()
+        self.addCleanup(reply.close)
+        self.app.processEvents()
+        narrow = reply.heightForWidth(250)
+        self.assertGreater(narrow, 100)
+        reply.setText("新回复")
+        self.assertLess(reply.heightForWidth(250), narrow)
+        reply.setText("研究内容与引用" * 50)
+        before = reply.minimumHeight()
+        reply.heightForWidth(600)  # Qt probes the width while the narrow minimum still applies.
+        reply.resize(600, reply.height())
+        self.app.processEvents()
+        self.assertLess(reply.minimumHeight(), before)
+        before = reply.heightForWidth(250)
+        font = reply.font()
+        font.setPixelSize(reply.fontMetrics().height() * 2)
+        reply.setFont(font)
+        self.assertGreater(reply.heightForWidth(250), before)
+
     def test_wrapped_label_shrinks_when_viewport_widens(self):
         from lumileaf.ui.research_overview import WrappedOverviewLabel
         label = WrappedOverviewLabel()

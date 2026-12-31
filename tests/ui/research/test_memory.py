@@ -1,6 +1,6 @@
 """Desktop memory lifecycle with a temporary library and a stub model."""
 from unittest.mock import patch
-from PySide6.QtCore import Qt, QUrl, QPointF
+from PySide6.QtCore import Qt, QUrl, QPoint, QPointF
 from PySide6.QtGui import QNativeGestureEvent, QPointingDevice
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QPushButton
@@ -87,6 +87,122 @@ class MemoryPageTests(WindowTestCase):
         self.assertNotIn("_pending_recall", saved)
         self.assertEqual(saved["recalled"][0]["run"], old["id"])
         self.assertTrue(any(msg.startswith("记忆召回") for _, msg in saved["trace"]))
+        thinking = w.turn_rows[saved["id"]][-1].thinking
+        thinking.toggle.click()
+        row = next(r for r in thinking.rows if r.title.text() == "记忆召回")
+        self.assertEqual(row.tag.text(), f"{len(saved['recalled'])} 条")
+        self.assertFalse(row.body.text())
+        self.assertTrue(row.arrow.isHidden())
+        w.sidebar_toggle.setChecked(True)
+        row.link.click()
+        QTest.qWait(60)
+        self.assertIs(w.tabs.currentWidget(), w.trace)
+        self.assertTrue(w.trace.isVisible())
+        self.assertEqual(w.detail_run[0]["id"], saved["id"])
+        index = row.key[1]
+        self.assertIn((saved["id"], index), w.expanded_trace)
+        labels = [label.text() for label in w.trace.rows[index].findChildren(QLabel)]
+        self.assertIn("召回明细", labels)
+        self.assertIn(old["id"][:8], " ".join(labels))
+        self.assertIn("固定样本", " ".join(labels))
+        self.assertNotIn("历史研究摘录", " ".join(labels))
+
+    def test_search_followup_reads_local_record_without_model_setup(self):
+        w = self.w
+        old = self.finish()
+        old["workflow"]["search_usage"] = {"web": 1}
+        old["evidence"].append(dict(id="https://example.org/paper", kind="web", title="Alpha source",
+                                    level="搜索摘要", text="Test content"))
+        old["answer"] += "外部线索【E2】"
+        self.window.config["model"] = ""
+        w.composer.setPlainText("你引用了哪些外部数据？")
+        with patch("lumileaf.ui.research.research_engines.configure") as configure:
+            w.start()
+            for _ in range(300):
+                if not w.active:
+                    break
+                QTest.qWait(10)
+        configure.assert_not_called()
+        self.assertIsNone(w.active)
+        saved = w.store.load()[0]["runs"][-1]
+        self.assertNotIn("_search_record", saved)
+        self.assertEqual(saved["workflow"]["search_record_id"], old["id"])
+        self.assertIn("Alpha source", saved["answer"])
+        self.assertEqual(saved["workflow"]["usage"]["model_calls"], 0)
+        self.assertEqual(saved["workflow"]["usage"]["searches"], 0)
+
+    def test_long_recall_opens_exact_trace_event_in_time_and_branch_views(self):
+        labels = [f"关键发现（{i:08x}）" for i in range(120)]
+        self.check_memory_event("记忆召回", "、".join(labels), "120 条")
+
+    def test_project_memory_only_shows_locations_in_the_expanded_trace(self):
+        locations = [f"#{i % 18 + 1} p.{i + 1}" for i in range(150)]
+        self.check_memory_event("课题记忆", "原文定位 " + "、".join(locations), "原文定位 150 处")
+
+    def check_memory_event(self, title, details, summary):
+        w = self.w
+        run = prepare_run(self.space, self.space["sources"], "核对记忆", {})
+        run["workflow"] = dict(mode="research", path_step="tasks",
+                               tasks=[dict(title="阅读", status="执行中", question="问题", refs=[])])
+        self.space["runs"].append(run)
+        w.active = self.space, run, RunLimit()
+        for _ in range(15):
+            w.append_trace(run, "任务规划 · 准备工作", "plan")
+        index = len(run["trace"])
+        labels = details.split("、")
+        original = title + " · " + details
+        w.append_trace(run, original, "plan")
+        w.append_trace(run, "执行子任务 · 阅读", "task-1")
+        w.show_sent_message(run)
+        QTest.qWait(50)
+        thinking = w.turn_rows[run["id"]][-1].thinking
+        row = next(r for r in thinking.rows if r.title.text() == title)
+        self.assertEqual(row.tag.text(), summary)
+        self.assertEqual(row.link.text(), "查看明细 ›")
+        self.assertFalse(row.body.text())
+        self.assertTrue(row.arrow.isHidden())
+        self.assertTrue(row.body.isHidden())
+        self.assertLess(row.height(), 50)
+        self.assertNotIn(labels[0], " ".join(l.text() for l in row.findChildren(QLabel)))
+        for mode in (w.trace.by_time, w.trace.by_branch):
+            mode.click()
+            w.show_detail((run, None, None), w.workflow_panel)
+            row.link.click()
+            QTest.qWait(90)
+            self.assertTrue(mode.isChecked())
+            self.assertIs(w.tabs.currentWidget(), w.trace)
+            self.assertIn((run["id"], index), w.expanded_trace)
+            event = w.trace.rows[index]
+            self.assertTrue(event.isVisible())
+            self.assertAlmostEqual(event.mapTo(w.trace.scroll.viewport(), QPoint()).y(), 8, delta=3)
+            rendered = " ".join(l.text() for l in event.findChildren(QLabel))
+            self.assertIn(labels[0], rendered)
+            self.assertIn(labels[-1], rendered)
+            self.assertEqual(run["trace"][index][1], original)
+            event.tile.clicked.emit()
+            QTest.qWait(30)
+            self.assertNotIn((run["id"], index), w.expanded_trace)
+            collapsed = " ".join(l.text() for l in w.trace.rows[index].findChildren(QLabel))
+            self.assertIn(summary, collapsed)
+            self.assertNotIn(labels[0], collapsed)
+        row.toggle.click()
+        self.assertIn((run["id"], index), w.expanded_trace)
+
+    def test_recall_excerpts_require_the_same_session_and_matching_event(self):
+        source = self.finish()
+        record = self.w.notebook.records(self.space)[source["id"]]
+        entry = record["items"][-1]
+        item = dict(run=source["id"], kind=entry["kind"], id=entry["id"])
+        run = dict(session_id=record["session"], recalled=[item], restart=dict(offset=1))
+        label = f"{item['kind']}（{source['id'][:8]}）"
+        self.assertIn(entry["text"], self.w.recall_text(run, 1, label))
+        self.assertEqual(self.w.recall_text(run, 0, label), label)
+        self.assertEqual(self.w.recall_text(run, 1, "旧事件"), "旧事件")
+        other = dict(run, session_id="another-session")
+        self.assertNotIn(entry["text"], self.w.recall_text(other, 1, label))
+        del item["id"]
+        self.assertIn(label, self.w.recall_text(run, 1, label))
+        self.assertNotIn(entry["text"], self.w.recall_text(run, 1, label))
 
     def test_shared_source_navigates_to_another_record(self):
         first = self.finish()

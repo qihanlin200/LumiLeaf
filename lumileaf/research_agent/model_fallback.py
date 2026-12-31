@@ -1,5 +1,6 @@
 """Answer an offline retrieval miss in the main conversation, outside report publication."""
 import re
+from lumileaf.services.academic_writing import ACADEMIC_WRITING
 
 
 def available(run):
@@ -41,7 +42,7 @@ def answer(run, state, count, emit, call):
     system = ("当前没有检索到可用的本地依据，未开启深度搜索。请直接依据模型已有知识回答原问题，"
               "区分通用知识、推断和无法核实的内容。涉及特定文献、实验或最新事实时说明无法确认的部分，"
               "尽量给出有帮助的通用解释。不可声称读过原文、检索了网络或通过审核，禁止虚构来源、页码或证据编号。"
-              "历史仅用于消解指代。界面已提示资料缺失，不必重复提示。")
+              "历史仅用于消解指代。界面已提示资料缺失，不必重复提示。" + ACADEMIC_WRITING)
     if run.get("requested_prompt"):
         system += "\n按用户指定的技能组织回答，仅使用不依赖外部证据的部分。\n" + run["requested_prompt"]
     if run.get("preferences"):

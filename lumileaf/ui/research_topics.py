@@ -66,18 +66,12 @@ class ResearchTopicTree(QTreeWidget):
         if event.button() == Qt.MouseButton.RightButton:
             event.accept()
             return
-        # A topic opens its remembered session. Do not let Qt subsequently select
-        # the parent cell over the session selected by currentItemChanged.
+        # Toggle the folder without selecting it or switching conversations.
         point = event.position().toPoint()
         item = self.itemAt(point)
-        if (event.button() == Qt.MouseButton.LeftButton and item and not item.parent()
-                and point.x() >= self.indentation()):
-            current = self.currentItem()
-            if current and current.parent() is item:
-                item.setExpanded(True)
-                self.scrollToItem(current)
-            else:
-                self.setCurrentItem(item)
+        if event.button() == Qt.MouseButton.LeftButton and item and item.parent() is None:
+            if self.columnAt(point.x()) == 0:
+                item.setExpanded(not item.isExpanded())
             event.accept()
             return
         super().mousePressEvent(event)

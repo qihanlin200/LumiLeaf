@@ -473,7 +473,7 @@ class CapabilityPage:
             if a.id in self.mcp_pending:
                 msg = auth_hint if auth else "正在读取公开样例…"
             hint = ("验证和测试会读取 W3C 标准页面。验证、测试和实际抓取均可能消耗账号额度。"
-                    if a.id == "mcp.brightdata" else "在问题中指定 @Deep Search 后按需使用。测试调用会发送公开样例，可能消耗服务额度。")
+                    if a.id == "mcp.brightdata" else "本轮要求深度搜索或指定 @Deep Search 时按需使用。测试调用会发送公开样例，可能消耗服务额度。")
             body.addWidget(label(msg or hint,
                                  "color:#b5cde1;", wrap=True))
         elif a.id == "local.quarto":
@@ -483,7 +483,7 @@ class CapabilityPage:
                                  "未找到 Quarto，预览和导出将使用内置排版。可安装 Quarto 或设置 LUMILEAF_QUARTO。",
                                  wrap=True))
         elif a.address:
-            body.addWidget(label("在主对话中输入 @Deep Search（深度搜索）可指定本轮使用外部检索。", "color:#a6b8ce;", wrap=True))
+            body.addWidget(label("在主对话中明确要求深度搜索或输入 @Deep Search，本轮即可使用外部检索。", "color:#a6b8ce;", wrap=True))
         controls = QWidget()
         buttons = QHBoxLayout(controls)
         buttons.setContentsMargins(16, 12, 16, 14)
@@ -574,7 +574,7 @@ class CapabilityPage:
         line.addWidget(skill_heading("调用方式" if a.skill else "调用权限"))
         line.addStretch()
         if a.id in TURN_MODES or (a.system and self.current_data["category"] != "task"):
-            line.addWidget(label({"research_mode": "意图识别或 @Research Mode", "deep_search": "仅 @Deep Search"}.get(a.id, "自动调用")))
+            line.addWidget(label({"research_mode": "意图识别或 @Research Mode", "deep_search": "明确要求或 @Deep Search"}.get(a.id, "自动调用")))
             body.addLayout(line)
             if self.scope and a.id in self.scopes()[-1]:
                 body.addWidget(action("恢复继承", lambda: self.change(a, inherit=True)))

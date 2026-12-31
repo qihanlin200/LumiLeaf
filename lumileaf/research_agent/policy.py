@@ -112,6 +112,7 @@ class Allowance:
         self.lock = Lock()
         self.pending = {}
         self.channels = {}
+        self.responses = {}
 
     def snapshot(self):
         with self.lock:
@@ -120,6 +121,26 @@ class Allowance:
     def channel_usage(self):
         with self.lock:
             return dict(self.channels)
+
+    def search_responses(self):
+        with self.lock:
+            return {k: dict(v) for k, v in self.responses.items()}
+
+    def observe_search(self, channel, action, *args, **kwargs):
+        """Count provider results before selection, once per uncached operation, without logging payloads."""
+        try:
+            result = action(*args, **kwargs)
+        except Exhausted:
+            raise
+        except Exception:
+            with self.lock:
+                row = self.responses.setdefault(channel, dict(received=0, failed=0))
+                row["failed"] += 1
+            raise
+        with self.lock:
+            row = self.responses.setdefault(channel, dict(received=0, failed=0))
+            row["received"] += len(result) if isinstance(result, list) else int(bool(result))
+        return result
 
     def charge(self, name, reserve=0, *, channel=None):
         with self.lock:

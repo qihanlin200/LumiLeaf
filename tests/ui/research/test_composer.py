@@ -1,7 +1,7 @@
 """The native composer uses real capability scopes and offline, intercepted jobs."""
 from unittest.mock import patch
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QListWidget, QPushButton
 
@@ -65,6 +65,46 @@ class ComposerTests(WindowTestCase):
         self.assertEqual(w.skill_picker.extract("user@Deep Search"), ("user@Deep Search", []))
         self.assertEqual(w.skill_picker.extract("请@深度模式 复查"), ("请复查", ["deep_search"]))
 
+    def test_plain_search_request_enables_search_before_authorization_for_one_turn(self):
+        w = self.w
+        question = "采用深度搜索，并且结合本地数据库，如何实现Agent记忆自进化？"
+        self.editor.setPlainText(question)
+        with patch.object(capabilities, "authorize_run", wraps=capabilities.authorize_run) as authorize, \
+                patch.object(self.window.pool, "start"):
+            w.start()
+        self.assertEqual(authorize.call_args.args[3:5], (True, True))
+        run = w.active[1]
+        self.assertEqual(run["question"], question)
+        self.assertEqual(run["mention_text"], question)
+        self.assertEqual(run["requested_modes"], ["deep_search"])
+        self.assertTrue(run["web_search"] and run["paper_search"])
+        w.on_event("done", ("已停止", ""))
+        self.editor.setPlainText("如何使用深度搜索？")
+        with patch.object(self.window.pool, "start"):
+            w.start()
+        self.assertFalse(w.active[1]["academic"])
+        w.on_event("done", ("已停止", ""))
+
+    def test_early_failure_from_before_automatic_search_retries_the_original_request(self):
+        from lumileaf.research_agent.service import prepare_run
+
+        w = self.w
+        question = "采用深度搜索，结合本地数据库分析 Agent 记忆"
+        old = prepare_run(self.space, [], "旧版提问", self.window.config,
+                          policy={"tools": ["library", "crossref"]})
+        old.update(question=question, status="失败", answer="未能识别请求，未调用外部检索。")
+        self.space["runs"].append(old)
+        self.editor.setPlainText("保留原有草稿")
+        with patch.object(self.window.pool, "start"):
+            w.open_detail(QUrl("research-resume:0"))
+        run = w.active[1]
+        self.assertEqual(run["requested_modes"], ["deep_search"])
+        self.assertEqual(run["question"], question)
+        self.assertTrue(run["paper_search"])
+        self.assertFalse(run["web_search"] or old["academic"])
+        self.assertEqual(self.editor.toPlainText(), "保留原有草稿")
+        w.on_event("done", ("已停止", ""))
+
     def test_manage_returns_to_draft_and_disabled_mode_cannot_be_sent(self):
         self.editor.insertPlainText("保留草稿 @")
         picker = self.w.skill_picker
@@ -89,6 +129,11 @@ class ComposerTests(WindowTestCase):
         self.assertIn("已停用", self.window.statusBar().currentMessage())
         self.assertIn("查证", self.editor.toPlainText())
         self.assertFalse(self.space["runs"])
+        self.editor.setPlainText("请采用深度搜索查证")
+        with patch.object(self.window.pool, "start") as start:
+            self.w.start()
+            start.assert_not_called()
+        self.assertIn("已停用", self.window.statusBar().currentMessage())
 
     def test_model_slider_engine_and_request_config(self):
         w = self.w

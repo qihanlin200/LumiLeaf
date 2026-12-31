@@ -85,6 +85,7 @@ class ReportPage(QWidget):
 class ResearchReportBrowser(MarkdownBrowser):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.async_math = True
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("QTextBrowser { border: 0; background: transparent; padding: 0; }")
         self.setMinimumWidth(0)

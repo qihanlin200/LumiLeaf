@@ -210,7 +210,7 @@ class PassageIndex:
                 break
         return selected
 
-    def context(self, question, budget, *, selection=None, quote="", byte_limit=False):
+    def context(self, question, budget, *, selection=None, quote="", byte_limit=False, originals=None):
         size = (lambda s: len(s.encode())) if byte_limit else len
         candidates = ([selection] if selection else []) + self.ranked(
             question, selection=selection, quote=quote)
@@ -235,6 +235,8 @@ class PassageIndex:
                 continue
             segment = label + body + "\n\n"
             parts.append(segment)
+            if originals is not None:
+                originals.append((None, tag, body))
             sources[tag] = {"page": passage.page, "rects": passage.rects}
             budget -= size(segment)
         return "".join(parts), sources

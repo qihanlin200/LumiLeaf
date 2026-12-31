@@ -42,6 +42,45 @@ class NativeTests(TestCase):
             with self.assertRaises(ValueError):
                 native.preflight(self.root, ["B2"])
 
+    def test_unpublished_review_cause_survives_scoring_without_draft(self):
+        doc = dict(build_sources(self.root)[0], id="P01")
+        docs = [doc]
+        actor = Tape("implementation", docs, "merged")
+        data = (CONFIG, "unused-test-secret", {}, resolve(dict(tools=["library"], max_searches=0)), lambda: True)
+
+        def invalid(config, key, messages, **kwargs):
+            if "独立审查最终草稿" in messages[0]["content"]:
+                return '{"verdict":"PASS","coverage":[],"reason":"private reviewer text"}'
+            return actor(config, key, messages, **kwargs)
+
+        with patch.object(native, "VERSIONS", {"P01": sha(Path(doc["path"]))}), \
+                patch.object(native, "runtime", return_value=data), \
+                patch.dict(CASES, implementation=(CASES["implementation"][0], "P01", "Delta procedure")), \
+                patch("socket.socket.connect", side_effect=AssertionError("network")), \
+                patch("lumileaf.research_agent.service.execute", partial(execute, model=invalid)):
+            native.run(self.out, ["A1"], docs)
+            row, = native.score(self.out)["rows"]
+        self.assertFalse(row["valid"])
+        self.assertEqual(row["review"]["model_verdict"], "PASS")
+        self.assertEqual(row["failure"]["category"], "记录校验")
+        self.assertIn("目标覆盖", row["failure"]["reason"])
+        self.assertIn("目标覆盖", (self.out/"report.md").read_text())
+        self.assertFalse((self.out/"runs/A1/answer.md").exists())
+        for path in self.out.rglob("*.json"):
+            self.assertNotIn("private reviewer text", path.read_text())
+            self.assertNotIn("追加可逆补丁", path.read_text())
+
+    def test_multi_goal_support_receipt_round_trip(self):
+        support = {3: dict(block=2, ref="E1"), 10: dict(block=1, ref="E9")}
+        correction = dict(kind="原文依据核对", trigger="目标 3、10 缺少原文依据。", status="已通过", support=support)
+        state = dict(final_reviews=[dict(model_verdict="PASS", correction=correction)])
+        meta = native.diagnostics(dict(status="已完成", workflow=state))
+        digest = content_id(meta)
+        save(self.root/"review.json", meta)
+        loaded = load(self.root/"review.json")
+        self.assertEqual(digest, content_id(loaded))
+        self.assertEqual(loaded["review"]["correction"]["support"]["10"], support[10])
+
     def test_end_to_end_no_reissue_and_tampered_answer(self):
         doc = dict(build_sources(self.root)[0], id="P01")
         docs = [doc]

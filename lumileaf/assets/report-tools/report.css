@@ -35,6 +35,7 @@ ul,ol{padding-left:1.6em}li+li{margin-top:.4em}li p{margin:0}
 blockquote{margin:1em 0;padding:.2em 1em;border-left:3px solid var(--accent)}
 .bars,.figure{margin:1.25em 0;padding:16px;background:var(--tint);border-radius:10px;break-inside:avoid}
 .bars svg{display:block;width:100%;max-width:500px;margin:12px auto 0;height:auto}
+.bars svg.ve-bars{max-width:min(24rem,500px)}
 .bars figcaption{text-align:center;font-weight:600}
 .bars svg text{fill:var(--ink)}.bars svg rect{fill:var(--accent)}
 .figure{white-space:pre-wrap;overflow:auto;text-align:center;padding:14px 4px}
@@ -109,8 +110,10 @@ nav.ve-toc a{font:inherit;white-space:normal;padding:8px}
 .columns,.pr-cards{display:flex;flex-wrap:wrap;align-items:stretch;row-gap:.8rem;margin:1rem 0}
 .column,.pr-cards .pr-item{min-width:0;padding:.75rem 1.1rem;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-2,9px);box-shadow:inset 0 2px var(--accent)}
 .pr-cards{gap:.85em}
-.pr-aside{display:flex;align-items:center;gap:1.3rem;flex-wrap:wrap}
+.pr-aside{display:flex;align-items:flex-start;column-gap:1.3rem;flex-wrap:wrap}
 .pr-aside>div{flex:1 1 18rem;min-width:0}
+.pr-aside>.pr-aside-text{flex:2 1 26rem}
+.pr-aside-text p{margin-block:.5rem}
 .pr-aside .ve-chart,.pr-aside .bars{margin:.5rem 0}
 .pr-cards .pr-item{flex:1 1 16rem}
 .columns .column{border-radius:0;flex-grow:1}

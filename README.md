@@ -42,7 +42,9 @@ For follow-up questions, LumiLeaf retrieves passages from the PDF and combines t
 
 The main agent can answer directly, look up a fact, or choose among the enabled methods in a library of 16 skills for multi-step research. Independent tasks can run in parallel. Downstream tasks inherit findings and citations. The app checks permissions and remaining budgets before each call.
 
-Type `@` in the main conversation to select capabilities for the current question. **Research Mode** can start automatically based on intent or explicitly through `@Research Mode` or `@研究模式`. **Deep Search** enables external retrieval for one question through `@Deep Search`, `@深度搜索` or `@深度模式`. Combine both with other skills. Choose **Manage** in the list to adjust global, project or next-turn availability.
+Type `@` in the main conversation to select capabilities for the current question. **Research Mode** can start automatically based on intent or explicitly through `@Research Mode` or `@研究模式`. **Deep Search** uses authorized external sources for the current turn when you explicitly ask to use deep search. You can also select `@Deep Search`, `@深度搜索` or `@深度模式`. Combine both with other skills. Choose **Manage** in the list to adjust global, project or next-turn availability.
+
+After a run, expand **Agent Thinking** and open the external search details to compare tool calls, saved results and citations. Repeated citations of the same evidence ID count once. Asking “Which external sources did you use?” reads the current session’s saved record without running another search. LumiLeaf flags missing information in older records.
 
 The library includes 14 built-in tools, six outbound [MCP services](docs/research_agent/MCP.md) and the local LumiLeaf MCP Server. With deep search enabled, the Bright Data SERP API finds web pages. The optional Bright Data MCP service reads up to three results per search. A public URL in the question can skip search. If retrieval fails, snippets remain labeled as snippets.
 

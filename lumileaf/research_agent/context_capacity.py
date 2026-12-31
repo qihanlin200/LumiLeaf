@@ -96,7 +96,7 @@ def reduced_room(body, current=None):
     return min(size, current if current is not None else size) // 2
 
 
-def request_with_evidence(config, prepare, send, emit, *, suffix='', stage=None, originals=None):
+def request_with_evidence(config, prepare, send, emit, *, suffix='', stage=None, originals=None, term_sources=None):
     """Build the metadata and its visible references together on every attempt."""
     capacity = input_capacity(config, stage=stage)
     room = None
@@ -121,6 +121,19 @@ def request_with_evidence(config, prepare, send, emit, *, suffix='', stage=None,
             continue
         if not view["visible"] and view["skipped"]:
             raise ModelContextLimitError("当前模型无法容纳所需原文，未将缺失的材料视为已读。")
+        # Only use space left after selecting the evidence. The source body
+        # stays byte-identical for the shared PDF prefix and receipt.
+        if term_sources:
+            from .evidence_context import evidence_glossary
+            spare = None if capacity is None else capacity - fixed - byte_size(body)
+            terms = evidence_glossary(term_sources, view, room=spare)
+            if terms and config and callable(config.get("count_tokens")):
+                sample = system + terms + prefix + body + ending
+                available = input_capacity(config, stage=stage, sample=sample)
+                if available is not None and byte_size(sample) > available:
+                    terms = ""
+            prefix = terms + prefix
+            fixed += byte_size(terms)
         shared = None
         if (originals and room is None and not view["skipped"] and not view.get("excerpts")):
             from .grounding import grounded_request

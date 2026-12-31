@@ -1,10 +1,11 @@
 """Interactive, three-column graph for a single research run."""
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen, QTextLayout, QTextOption
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFrame, QGraphicsItem, QGraphicsScene, QGraphicsView
 
 from lumileaf.research_agent.notebook import KINDS
+from .elided_label import draw_lines
 from .theme import theme_color
 from .work_rail import draw_symbol
 
@@ -23,28 +24,6 @@ def symbol(p, name, x, y, size, tint):
     p.scale(size / 26, size / 26)
     draw_symbol(p, name, color(tint))
     p.restore()
-
-
-def draw_lines(p, text, x, y, width, count, spacing):
-    """Wrap at word boundaries and elide only the final visible line."""
-    lines = QTextLayout(text, p.font())
-    option = QTextOption()
-    option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-    lines.setTextOption(option)
-    lines.beginLayout()
-    for i in range(count):
-        line = lines.createLine()
-        if not line.isValid():
-            break
-        line.setLineWidth(width)
-        if i == count - 1:
-            # QTextLine offsets are counted in UTF-16 units.
-            rest = text.encode("utf-16-le")[line.textStart()*2:].decode("utf-16-le")
-            fm = QFontMetrics(p.font())
-            p.drawText(x, y + i*spacing + fm.ascent(), fm.elidedText(rest, Qt.TextElideMode.ElideRight, width))
-        else:
-            line.draw(p, QPointF(x, y + i*spacing))
-    lines.endLayout()
 
 
 class Node(QGraphicsItem):

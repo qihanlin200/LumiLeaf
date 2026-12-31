@@ -1,5 +1,5 @@
 """Shared offline report for the desktop, browser and PDF. Only the published answer can supply report content."""
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
 from pathlib import Path
 import re
@@ -129,7 +129,19 @@ def _block(text, labels, draw):
     return "".join(parser.parts).strip()
 
 
+def _short_paragraph(content):
+    """Only share a row with brief prose. Count citation labels as the reader sees them."""
+    if not (content.startswith("<p>") and content.endswith("</p>") and content.count("<p>") == 1):
+        return False
+    return len(unescape(re.sub(r"<[^>]+>", "", content))) <= 120
+
+
 def visual_report(run, tools=None, *, theme=None, size=16):
+    return report_documents(run, tools, theme=theme, size=size)[0]
+
+
+def report_documents(run, tools=None, *, theme=None, size=16):
+    """Build both readers from the same sanitized content, before adding scripts and navigation."""
     tools = [] if tools is None else tools
     answer = next((s["text"] for s in outcome_sections(run) if s["area"] == "answer"), "")
     if not answer:
@@ -214,12 +226,17 @@ def visual_report(run, tools=None, *, theme=None, size=16):
         if legacy_tables and ve:
             before += "".join(render_chart(chart) for chart in comparisons(text))
         content = _block(text, labels, plan["mermaid"])
+        left, right = illustrations("left"), illustrations("right")
+        beside = bool(left) != bool(right) and _short_paragraph(content)
         if i in targets:
             content = f'<div id="pr-b{i}" data-ref="pr-b{i}" class="pr-original">{content}</div>'
-        left, right = illustrations("left"), illustrations("right")
-        if left or right:
-            cells = "".join(f"<div>{item}</div>" for item in (left, content, right) if item)
-            content = f'<div class="pr-aside">{cells}</div>'
+        if beside:
+            art = f'<div>{left or right}</div>'
+            prose = f'<div class="pr-aside-text">{content}</div>'
+            content = f'<div class="pr-aside">{art + prose if left else prose + art}</div>'
+        else:
+            # Keep the introduction and its list together even for saved side placements.
+            content += left + right
         after = illustrations("after")
         attr = f' data-label="{escape(label)}"' if label else ""
         return f'<div data-pr-block="{i}"{attr}>{before}{content}{after}</div>'
@@ -295,9 +312,12 @@ def visual_report(run, tools=None, *, theme=None, size=16):
     grid = ' class="grid"' if nav and plan["toc"] == "side" else ' class="pr-top"'
     register = plan["register"] if ve else "none"
     width = plan["width"]
-    return (f'<!doctype html><html lang="zh-CN" data-register="{register}" data-width="{width}"><meta charset="utf-8"><title>{question}</title>'
+    header = (f'<header><small><strong>研究报告</strong>{escape(status)}</small>'
+              f'<h1>{question}</h1></header>')
+    html = (f'<!doctype html><html lang="zh-CN" data-register="{register}" data-width="{width}"><meta charset="utf-8"><title>{question}</title>'
             f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<style>{kit_css}{_style(theme, size)}</style><body>{defs}<main><header><small><strong>研究报告</strong>{escape(status)}</small>'
-            f'<h1>{question}</h1></header><article>{opening}<div{grid}>{nav}'
+            f'<style>{kit_css}{_style(theme, size)}</style><body>{defs}<main>{header}'
+            f'<article>{opening}<div{grid}>{nav}'
             f'<div class="body">{content}</div></div></article></main>{script}</body></html>')
+    return html, header + opening + content

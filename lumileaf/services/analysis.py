@@ -4,6 +4,7 @@ import inspect
 import re
 import time
 from urllib.parse import urlparse
+from .academic_writing import ACADEMIC_WRITING, definitions, glossary
 from .evidence_index import evidence_tree, render_evidence_tree, stored_evidence_tree, visible_segment
 from .persona import with_persona
 from .themes import DEFAULT_THEME_ID
@@ -277,6 +278,8 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
     old_profile = resume.get('profile') or ()
     legacy_budget = (old_profile[2] - len(system['content']) - 1000
                      if len(old_profile) > 2 and (completed or resume.get('partial')) else None)
+    # Preserve the page boundaries used by legacy, position-based checkpoints.
+    system['content'] += ACADEMIC_WRITING
     if mode != 'quick':
         system['content'] += '\n' + DEEP_REPORT_FORMAT
     quick_guide = (
@@ -333,7 +336,7 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
             raise AnalysisStopped()
 
     def event(kind, **data): emit(json.dumps(dict(kind=kind, **data), ensure_ascii=False))
-    def request(content, title):
+    def request(content, title, *, originals=(), expanded=()):
         nonlocal step
         check_stop()
         index = step
@@ -349,6 +352,12 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
         if skill_prompt and index and skill_prompt() != skill:
             raise ValueError("阅读技能已变化，请重新确认后继续。")
         content = extras + content
+        if originals:
+            spare = None if capacity is None else capacity - byte_size(system["content"] + content)
+            if prefix and spare is not None:
+                spare -= byte_size(prefix + continuation)
+            content += glossary(((None, f"p.{n+1}", body) for n, body in originals),
+                                room=spare, expanded=set(expanded).union(definitions(prefix)))
         messages = [system, {'role':'user','content':content}]
         if prefix:
             if capacity is None:
@@ -380,6 +389,17 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
         event('model_call', title=title, seconds=round(time.monotonic() - started, 1), usage=usage)
         event('checkpoint', title=title, text=result)
         return result
+    by_number = dict(pages)
+
+    def selected_pages(chunk):
+        # Use the actual sample, including partially displayed pages. Only
+        # accept locations and text that can be matched back to the PDF.
+        sections = re.split(r"(?m)^\[第 (\d{1,9}) 页(?:·节选)?\]\n", chunk)
+        for label, part in zip(sections[1::2], sections[2::2]):
+            n = int(label) - 1
+            if part.strip() and part.strip() in by_number.get(n, ""):
+                yield n, part
+
     if mode == 'quick':
         room = remaining(quick_guide + "重点页节选（其余页面未逐段阅读）\n")
         if room is not None:
@@ -397,7 +417,7 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
         event('plan', total=1, completed=min(len(completed), 1))
         result = request(
             quick_guide+scope+'\n'+context,
-            '快速概要 · '+scope)
+            '快速概要 · '+scope, originals=selected_pages(context))
         return dict(text=result, scope=scope, segments=1)
     if mode == 'full':
         event('plan', plan='full-v1', total=1, completed=min(len(completed), 1))
@@ -410,7 +430,7 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
                 '正文从二级标题开始，不要重复界面的一级报告标题。'
                 + DEEP_EVIDENCE_FORMAT + DEEP_FLOW_FORMAT + DEEP_FIGURE_FORMAT
                 + DEEP_STRENGTHS_FORMAT + '\n\n' + context,
-                '全文精读 · 完整原文')
+                '全文精读 · 完整原文', originals=pages)
         except ModelContextLimitError as exc:
             raise ModelContextLimitError('全文超出当前模型上下文，请选择分段精读或更换模型。') from exc
         return dict(text=report, report=report,
@@ -434,7 +454,7 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
                 +DEEP_EVIDENCE_FORMAT+DEEP_FLOW_FORMAT+DEEP_FIGURE_FORMAT+
                 '在优点与可改进点之前给出重要章节覆盖说明。'+DEEP_STRENGTHS_FORMAT+
                 '模型不能直接看到图片，不要根据图题猜测图像内容。\n\n'+context,
-                '全文精读 · 完整原文')
+                '全文精读 · 完整原文', originals=pages)
         except ModelContextLimitError:
             if resume:
                 raise
@@ -461,7 +481,7 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
             '数值及疑点，覆盖全部已提供页面。'+NARROW_SEGMENT_FORMAT+
             DEEP_FIGURE_FORMAT+
             '不要重复粘贴原文，也不要省略反例或失败结果。\n\n'+context,
-            '全文精读 · 完整原文')
+            '全文精读 · 完整原文', originals=pages)
         report, segments_text = split_deep_response(result)
         if not segments_text:
             segments_text = '模型未单独输出分段记录，可重新阅读。'
@@ -486,16 +506,18 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
           completed=min(len(completed), len(chunks)+1))
     results = []
     segment_records = []
+    expanded = set()
     for i, chunk in enumerate(chunks):
         page_numbers = [int(number) for number in re.findall(r'\[第 (\d+) 页\]', chunk)]
         page_range = ('页码见原文' if not page_numbers else
                       f'第 {page_numbers[0]} 页' if len(set(page_numbers)) == 1 else
                       f'第 {page_numbers[0]}—{page_numbers[-1]} 页')
-        result = request(
-            segment_guide+chunk,
-                         f'全文精读 · 第 {i+1}/{len(chunks)} 段')
+        result = request(segment_guide+chunk, f'全文精读 · 第 {i+1}/{len(chunks)} 段',
+                         originals=selected_pages(chunk), expanded=expanded)
         segment_records.append({'title': f'第 {i+1} 段分析', 'pages': page_range, 'text': result})
-        results.append(f'## 第 {i+1} 段分析 · {page_range}\n\n'+visible_segment(result))
+        visible = visible_segment(result)
+        results.append(f'## 第 {i+1} 段分析 · {page_range}\n\n'+visible)
+        expanded.update(definitions(visible))
     index = evidence_tree(segment_records)
     material = render_evidence_tree(index)
     # Keep the original page boundaries, and calibrate the synthesis budget from actual usage.
@@ -531,9 +553,7 @@ def run_analysis(pages, config, key, mode, complete, emit, *, theme=DEFAULT_THEM
           size(material + details) <= direct_limit):
         material += details
     event('phase', phase='final', synthesis_capacity=capacity)
-    final = request(
-            final_guide+material,
-        '生成全文精读总报告')
+    final = request(final_guide+material, '生成全文精读总报告', originals=pages)
     segments_text = '\n\n'.join(results)
     return dict(text=final+'\n\n---\n\n# 分段精读记录\n\n'+segments_text,
                 report=final, segments_text=segments_text,

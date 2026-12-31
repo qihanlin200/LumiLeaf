@@ -364,11 +364,26 @@ QPushButton#SkillDomainToggle { text-align: left; color: #66ddda; background: #1
 QScrollArea#SkillDetailScroll, QScrollArea#SkillDetailScroll > QWidget > QWidget { background: transparent; border: 0; }
 QWidget#LibraryPanel { background: #0e1520; }
 QWidget#PanelHeader { background: #101824; border-bottom: 1px solid #263345; }
-QWidget#ResearchWorkbench { background: #0e1520; border: 1px solid #263345; border-radius: 12px; }
-QScrollArea#ResearchDiscussionScroll, QWidget#ResearchDiscussionPanel { border: 0; background: transparent; }
+QSplitter#ResearchSplit::handle { background: transparent; }
+QSplitter#ResearchSplit::handle:hover { background: #263345; border-radius: 4px; }
+QWidget#ResearchTopics, QWidget#ResearchWorkbench, QStackedWidget#ResearchDetails {
+    background: #0e1520; border: 1px solid #263345; border-radius: 12px;
+}
+/* With the frame, the stack insets both detail pages by 12px horizontally and 10px vertically. */
+QStackedWidget#ResearchDetails { padding: 9px 11px; }
+QTabBar#ResearchTabs, QTabBar#ResearchSidebarTabs, QTabWidget#ResearchDetailTabs::pane { background: transparent; }
+QTabBar#ResearchTabs::tab, QTabBar#ResearchSidebarTabs::tab {
+    color: #a6b8ce; background: transparent; padding: 10px; border-bottom: 2px solid transparent;
+}
+QTabBar#ResearchTabs::tab:hover, QTabBar#ResearchSidebarTabs::tab:hover { background: #172536; }
+QTabBar#ResearchTabs::tab:selected, QTabBar#ResearchSidebarTabs::tab:selected { color: #66ddda; border-bottom-color: #66ddda; }
+QTabBar#ResearchTabs::scroller, QTabBar#ResearchSidebarTabs::scroller { width: 48px; }
+QTabBar#ResearchTabs QToolButton, QTabBar#ResearchSidebarTabs QToolButton { border: 0; background: #0e1520; }
+QTabBar#ResearchTabs QToolButton:hover, QTabBar#ResearchSidebarTabs QToolButton:hover { background: #172536; }
+QScrollArea#ResearchDiscussionScroll, QScrollArea#ResearchDiscussionScroll > QWidget > QWidget,
+QWidget#ResearchDiscussionPanel { border: 0; background: transparent; }
 QScrollArea#ThinkingScroll, QScrollArea#ThinkingScroll > QWidget > QWidget { border: 0; background: transparent; }
 QScrollArea#ExecutionPathView, QScrollArea#ExecutionPathView > QWidget > QWidget { border: 0; background: transparent; }
-QTabBar#ResearchSidebarTabs::tab { padding: 10px 7px; }
 QPushButton#BranchArrow, QPushButton#BranchJump { padding: 0; background: transparent; color: #a6b8ce; border: 0; border-radius: 5px; font-size: 19px; }
 QPushButton#BranchJump { background: #263345; font-size: 12px; font-weight: bold; }
 QPushButton#BranchJump:checked { background: #17313c; border: 1px solid #3c7180; color: #66ddda; }
@@ -465,8 +480,6 @@ QPushButton#TraceExport { color: #66ddda; background: #101824; border: 1px solid
 QPushButton#TraceExport:hover { background: #17313c; }
 QLabel#ResearchStatus { padding: 4px 9px; background: #17313c; color: #66ddda; border-radius: 9px; }
 QLabel#ResearchPercentage { font-size: 15px; font-weight: 600; }
-QTabBar#ResearchTabs::tab { color: #a6b8ce; background: transparent; padding: 9px 12px; border-bottom: 2px solid transparent; }
-QTabBar#ResearchTabs::tab:selected { color: #66ddda; border-bottom-color: #66ddda; }
 QPushButton#ResearchEvidenceCard { background: #101824; border: 1px solid #263345; border-radius: 10px; padding: 0; }
 QPushButton#ResearchEvidenceCard:hover, QPushButton#ResearchEvidenceCard:focus { background: #17313c; border-color: #66ddda; }
 QScrollArea#ResearchEvidenceMatrix, QWidget#ResearchEvidenceBody,

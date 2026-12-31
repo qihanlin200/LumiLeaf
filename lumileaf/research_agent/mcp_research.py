@@ -295,8 +295,9 @@ def retrieve(query, run, capabilities, limit, send):
             limit.before_dispatch()
             # Reserve the first read before even opening a connection.
             limit.allowance.charge("searches", channel=key)
-            row = read(key, services[key], tool, target, question if key == "mcp.git" else query,
-                       check=limit.before_dispatch, charge=charge)
+            row = limit.allowance.observe_search(key, read, key, services[key], tool, target,
+                                                 question if key == "mcp.git" else query,
+                                                 check=limit.before_dispatch, charge=charge)
             limit.before_dispatch()
             results.append(row)
             send("trace", f"外部检索 · MCP · {row['title']}")

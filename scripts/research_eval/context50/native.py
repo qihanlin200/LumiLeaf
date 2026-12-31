@@ -42,6 +42,40 @@ def preflight(batch, ids=None):
     return ids, docs
 
 
+def diagnostics(run):
+    """Only emit validator messages and counters, never the draft or model feedback."""
+    state = run["workflow"]
+    audit = (state.get("final_reviews") or [{}])[-1]
+    review = {k: audit[k] for k in ("model_verdict", "verdict", "failure", "normalized",
+                                    "protocol", "local_corrections", "invalid_blocks", "unsupported_goals") if k in audit}
+    if audit:
+        review.update(batches=len(audit.get("batches", [])), visible=len(audit.get("visible", [])),
+                      skipped=len(audit.get("skipped", [])), issues=len(audit.get("issues", [])))
+    if audit.get("correction"):
+        review["correction"] = {k: audit["correction"][k] for k in ("kind", "trigger", "status", "support", "blocks")
+                                if k in audit["correction"]}
+        # Make the digest stable across JSON's conversion of integer object keys.
+        if "support" in review["correction"]:
+            review["correction"]["support"] = {str(n): item for n, item in audit["correction"]["support"].items()}
+    failure = None
+    if run["status"] not in ("已完成", "部分完成"):
+        cause = state.get("withheld") or audit.get("error") or state.get("stop_reason")
+        if not cause and run["status"] == "未发布":
+            cause = run.get("answer")
+        failure = dict(stage=state.get("path_step") or state.get("phase"),
+                       category=audit.get("failure") or run["status"],
+                       reason=" ".join(str(cause or run["status"]).split())[:500])
+    ratios = []
+    for n, row in enumerate(run.get("evidence", []), 1):
+        if row.get("ratio_role") and row.get("id") in VERSIONS and type(row.get("page")) is int:
+            ratios.append(dict(ref=n, page=f"{row['id']}:{row['page']+1}", role=row["ratio_role"],
+                               decision=any(n in r.get("visible", []) for r in state.get("reviews", [])),
+                               writing=n in state.get("writing_view", {}).get("visible", []),
+                               audit=n in audit.get("visible", []),
+                               draft_cited=n in audit.get("requested", [])))
+    return dict(review=review, failure=failure, ratio_trace=ratios)
+
+
 def receipt(run, layout):
     """Retain page locators and digests, never private prompts, drafts or raw excerpts."""
     state = run["workflow"]
@@ -86,7 +120,7 @@ def receipt(run, layout):
         pages[str(i)] = f"[{code}:{page+1}]"
     return dict(status=run["status"], verdict=pub.get("verdict"), answer_hash=pub.get("answer_id"),
                 pages=pages, requests=requests, prefix_views=prefix_views, stage_calls=dict(stages), issues=issues, goal_coverage=checks["goal_coverage"],
-                evidence_count=len(run["evidence"]), layout=bool(layout), **perf)
+                evidence_count=len(run["evidence"]), layout=bool(layout), **diagnostics(run), **perf)
 
 
 def grade(cid, meta, answer):
@@ -199,10 +233,13 @@ def read_row(out, cid, manifest_hash):
                   "layout", "calls", "elapsed_ms", "stage_calls", "prompt_tokens", "completion_tokens",
                   "first_chunk_ms", "cache_rate", "supplements", "revisions"):
             row[k] = meta[k]
-        for k in ("provider_wall_ms", "cached_input_tokens", "reasoning_tokens", "requests", "prefix_views"):
+        for k in ("provider_wall_ms", "cached_input_tokens", "reasoning_tokens", "requests", "prefix_views",
+                  "review", "failure", "ratio_trace"):
             if k in meta:
                 row[k] = meta[k]
-        require(meta["status"] in ("已完成", "部分完成"), "未发布")
+        failure = meta.get("failure") or {}
+        require(meta["status"] in ("已完成", "部分完成"),
+                " · ".join(filter(None, (failure.get("category"), failure.get("reason")))) or "未发布")
         require(not meta["issues"], "、".join(meta["issues"]))
         row.update(grade(cid, meta, (folder/"answer.md").read_bytes().decode("utf8")))
         row["valid"] = True
@@ -277,7 +314,16 @@ def score(out, baseline=None, min_coverage=None):
         if row.get("lost_pages"):
             miss += " 丢失参考页 " + "、".join(row["lost_pages"])
         cols = [row.get(k) for k in ("case", "status", "verdict", "coverage", "delta", "calls", "elapsed_ms")]
-        lines.append("| " + " | ".join(str(v) if v is not None else "—" for v in cols) + " | " + miss + " |")
+        lines.append("| " + " | ".join(str(v) if v is not None else "—" for v in cols) + " | "
+                     + miss.replace("|", r"\|") + " |")
+    for row in rows:
+        review = row.get("review", {})
+        correction = review.get("correction")
+        changes = list(review.get("local_corrections", []))
+        if correction:
+            changes.append(f"{correction['kind']}（{correction['status']}） · {correction['trigger']}")
+        if changes:
+            lines.append(f"\n{row['case']} 审查补正　" + "、".join(changes))
     if min_coverage is not None:
         lines += ["", f"逐题最低覆盖 {min_coverage}，未达标题目为 " + ("、".join(report["below_threshold"]) or "无")]
     if report["regressions"]:

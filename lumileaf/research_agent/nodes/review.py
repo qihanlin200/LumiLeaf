@@ -1,19 +1,22 @@
 """Independent draft review. A reviewer selects text, never authors published text."""
-from lumileaf.services.analysis import ModelContextLimitError
+from lumileaf.services.analysis import AnalysisStopped, ModelContextLimitError
 
-from ..context_capacity import input_capacity
+from ..context_capacity import byte_size, input_capacity
 from ..decisions import fits, record
 from ..review_read import readable_sources, repair_available, return_to_source
 from ..synthesis import article_task, paragraph_sources
-from ..evidence_context import citations
+from ..evidence_context import citations, evidence_glossary
 from ..review_materials import ReviewSpaceError, review_plan, review_sources
-from ..review_protocol import bind_review, check_batch, encode, read_record, review_form, review_instruction
+from ..ratio_evidence import GUIDE, core_refs
+from ..review_protocol import (bind_review, check_batch, confirm_support, encode, read_record, repair_locations,
+                               repair_metadata, review_form, review_instruction)
 from ..inquiry import review_goals
 from ..path_events import enter_path
 from ..policy import Exhausted
+from ..search_provenance import search_note
 from ..storage import content_id
-from ..publication import (ReviewFormatError, invalid_citation_blocks, normalize_check_blocks,
-                           normalize_partition, release)
+from ..publication import (BlockMappingError, ReviewFormatError, SourceMappingError, invalid_citation_blocks,
+                           normalize_check_blocks, normalize_partition, release)
 from ..delivery import paper_only, purpose
 from ..revisions import close_conflicts, issue_context, open_issues, register_conflicts, review_issues, split_blocks
 
@@ -44,7 +47,7 @@ def fingerprint(run, state, draft, evidence):
                        state.get("review_feedback"), draft])
 
 
-def withhold(state, publish, emit, reason):
+def withhold(state, publish, emit, reason, *, failure=None):
     for key in ("publication", "approval", "mindmap"):
         state.pop(key, None)
     for goal in state.get("requirements", []):
@@ -52,6 +55,12 @@ def withhold(state, publish, emit, reason):
             goal["status"] = "待复核"
     state["quality"] = "待核验"
     state["withheld"] = reason
+    if state.get("final_reviews"):
+        audit = state["final_reviews"][-1]
+        audit.setdefault("failure", failure or ("修订校验" if state.get("revision_count") else "发布校验"))
+        audit.setdefault("error", reason)
+        if audit.get("correction", {}).get("status") in ("未完成", "已返回"):
+            audit["correction"]["status"] = "未通过"
     record(state, "withhold", reason)
     emit("trace", f"未发布 · {reason}")
     publish("未发布")
@@ -155,6 +164,14 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
         context["reread"] = [f"E{n}" for n in reread]
     context["form"] = review_form(context)
     instruction = review_instruction(state, context)
+    instruction += search_note(state, evidence, requested=run.get("deep_search_enabled"), draft=draft)
+    anchors = core_refs(evidence)
+    if anchors:
+        audit["ratio_refs"] = anchors
+        context["ratio_sources"] = {f"E{n}": evidence[n-1]["ratio_role"] for n in anchors}
+        instruction += (GUIDE + " 独立核查 ratio_sources 中未被正文引用的原文，尤其检查否定性断言。"
+                        "命中同一数字不等于同一指标。若核心归因错误或把不同分母混用，必须退回修订，"
+                        "在 reason 中写明正确依据的 E 编号，定位错误段落并要求原文支撑。")
 
     def dispatch_batches(config):
         batches, estimate = review_plan(state, evidence, order, protected, instruction, context, config)
@@ -184,13 +201,23 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
             else:
                 if audit["visible"]:
                     context["prechecked"] = [f"E{n}" for n in audit["visible"]]
-                response = assess(instruction, encode(context))
+                # Keep the raw evidence and its audit record intact. Rebuild
+                # the hints from exactly the spans the reviewer can inspect.
+                payload = encode(context)
+                capacity = input_capacity(config)
+                spare = None if capacity is None else capacity - byte_size(instruction + payload)
+                terms = evidence_glossary(evidence, batch, room=spare)
+                if terms:
+                    extra = encode(dict(terminology=terms))
+                    if spare is None or byte_size(extra) <= spare:
+                        payload = encode(dict(context, terminology=terms))
+                response = assess(instruction, payload)
             audit["batches"].append(batch)
             audit["visible"].extend(refs)
             audit["excerpts"].extend(excerpts)
             checked = set(audit["visible"])
             audit["skipped"] = [n for n in order if n not in checked] + missing
-        return read_record(response), objections
+        return read_record(response, corrections=audit.setdefault("local_corrections", [])), objections
 
     try:
         try:
@@ -210,6 +237,7 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
             raw, objections = dispatch_batches(config)
         audit["batches"][-1]["verdict"] = (raw.get("verdict") if raw.get("verdict") in
                                            ("PASS", "LIMITED", "REWORK") else "无效")
+        audit["model_verdict"] = audit["batches"][-1]["verdict"]
         audit["protocol"] = "form" if "coverage" in raw else "legacy"
         if isinstance(raw.get("coverage"), list):
             audit["coverage"] = raw["coverage"]
@@ -232,11 +260,13 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
     except ReviewFormatError as exc:
         audit.update(failure="记录校验", error=str(exc), verdict="未发布")
         return withhold(state, publish, emit, "记录校验未通过。" + str(exc))
+    except AnalysisStopped:
+        raise
     except Exhausted:
-        return withhold(state, publish, emit, "审查额度不足。")
+        return withhold(state, publish, emit, "审查额度不足。", failure="审查额度")
     except Exception as exc:
         limit.check()
-        return withhold(state, publish, emit, f"审查无法完成（{type(exc).__name__}）。")
+        return withhold(state, publish, emit, f"审查无法完成（{type(exc).__name__}）。", failure="审查异常")
     limit.check()
     if stamp != fingerprint(run, state, draft, evidence):
         return withhold(state, publish, emit, "审查期间依据或目标发生变化，需重新核对。")
@@ -248,7 +278,32 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
     reason = reason.strip() if isinstance(reason, str) else ""
     audit["reason"] = reason
     verdict = result.get("verdict")
-    audit["model_verdict"] = verdict if verdict in ("PASS", "LIMITED", "REWORK") else "无效"
+
+    def correct(kind, error, operation, needed):
+        # The ledger can change when objections are registered. Bind the
+        # correction to that exact state, before granting any edit rights.
+        if ("correction" in audit or state.get("closing") or limit.finish.is_set()
+                or not fits(limit, needed)):
+            raise ReviewFormatError(f"{error} 当前已收尾或补正额度不足。")
+        mark = fingerprint(run, state, draft, evidence)
+        info = audit["correction"] = dict(kind=kind, trigger=str(error), status="未完成")
+        emit("trace", f"审查补正 · {kind}")
+        limit.before_dispatch()
+        if not limit.current_scope():
+            raise ReviewFormatError("补正前原文范围已变化。")
+        try:
+            value = operation()
+        except (AnalysisStopped, ReviewFormatError):
+            raise
+        except Exception as exc:
+            limit.check()
+            raise ReviewFormatError(f"审查补正无法完成（{type(exc).__name__}）。") from exc
+        limit.before_dispatch()
+        if (limit.finish.is_set() or not limit.current_scope()
+                or mark != fingerprint(run, state, draft, evidence)):
+            raise ReviewFormatError("补正期间已收尾或审查依据发生变化。")
+        info["status"] = "已返回"
+        return value
 
     if verdict == "REWORK":
         audit["verdict"] = "REWORK"
@@ -258,15 +313,25 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
         audit["reason"] = reason
         if state.get("closing") or limit.finish.is_set():
             return withhold(state, publish, emit, "按当前依据收尾，草稿仍需修订。")
-        if stop:
-            return withhold(state, publish, emit, stop)
         if not repair_available(state, run, limit):
-            return withhold(state, publish, emit, "本轮未允许修订或剩余额度不足。")
+            return withhold(state, publish, emit, "本轮未允许修订或剩余额度不足。", failure="修订额度")
+        pending = [item for item in open_issues(state) if not item["block"]]
+        if (pending and not context["ledger"] and not state.get("stalled_reviews")
+                and all(len(i["rounds"]) == 1 for i in pending)):
+            try:
+                positions = correct("问题定位", stop, lambda: repair_locations(pending, context, assess), 2)
+            except ReviewFormatError as exc:
+                return withhold(state, publish, emit, str(exc), failure="问题定位")
+            for item, block in zip(pending, positions):
+                item["block"] = block
+            audit["correction"].update(status="已通过", blocks=positions)
+        elif stop:
+            return withhold(state, publish, emit, stop, failure="修订条件")
         if result.get("read") not in (None, {}):
             failure = return_to_source(result["read"], state, run, limit, sources, evidence, originals, emit)
             if failure:
                 audit["read_error"] = failure
-                return withhold(state, publish, emit, failure)
+                return withhold(state, publish, emit, failure, failure="定向补读")
         if result.get("rewrite_article") is True and article_task(state) and not state.get("review_read"):
             state["rewrite_article"] = True
         state["revision_count"] = 1
@@ -288,8 +353,40 @@ def review_node(graph_state, *, run, state, evidence, publish, emit, assess, lim
             emit("trace", "本地校正 · 统一审查段落编号")
     args = goals, blocks, originals, state.get("conflicts")
     application = mode == "apply"
+
+    def validate_release(row):
+        return release(row, *args, application=application, request=run["question"])
+
     try:
-        decision = release(normalized, *args, application=application, request=run["question"])
+        try:
+            decision = validate_release(normalized)
+        except (BlockMappingError, SourceMappingError) as exc:
+            # Do not reinterpret evidence IDs, infer missing judgments, or
+            # permit a corrected mapping to widen a limited approval.
+            entries = normalized["checks"]
+            if (len(entries) != len(goals) or
+                    not all(isinstance(c, dict) and "blocks" in c and "refs" not in c
+                            and type(c.get("goal")) is int and c.get("status") in ("met", "missing")
+                            for c in entries) or {c["goal"] for c in entries} != set(goal_text)):
+                raise
+            if isinstance(exc, SourceMappingError):
+                audit["unsupported_goals"] = exc.goals
+                if (verdict != "PASS" or invalid or state.get("conflicts")
+                        or len(audit["batches"]) != 1):
+                    raise
+                spans = {e["ref"]: e["spans"] for e in audit["excerpts"]}
+                visible = {}
+                for n in originals:
+                    source = evidence[n-1]["text"]
+                    visible[f"E{n}"] = [source[a:b] for a, b in spans[n]] if n in spans else [source]
+                normalized, additions = correct(
+                    "原文依据核对", exc, lambda: confirm_support(normalized, context, exc.goals, visible, assess), 1)
+                audit["correction"]["support"] = additions
+            else:
+                normalized = correct("目标段落映射", exc,
+                                     lambda: repair_metadata(normalized, context, exc, assess), 1)
+            decision = validate_release(normalized)
+            audit["correction"]["status"] = "已通过"
     except ValueError as exc:
         audit["failure"] = "记录校验" if isinstance(exc, ReviewFormatError) else "内容核验"
         audit.update(error=str(exc), verdict="未发布")

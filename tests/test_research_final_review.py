@@ -101,6 +101,29 @@ class FinalReviewTests(TestCase):
                 self.assertIn("negative", data["evidence"])
         self.assertEqual(len(self.calls), 3)
 
+    def test_uncited_ratio_counterevidence_reaches_the_same_review_and_editor(self):
+        self.run["question"] = "20% 的分母是什么？"
+        self.blocks = ["没有查到相关占比【E1】。"]
+        self.rows.append(paper("20% of evaluated pairs", level="原文",
+                               ratio_role="比例原文", ratio_score=5))
+
+        def assess(system, text):
+            data = json.loads(text)
+            self.calls.append((system, data))
+            return json.dumps(dict(verdict="REWORK", issues=[dict(
+                block="B1", goal=1, reason="E3 直接报告了分母", suggestion="核对评估组合",
+                requires_source=True)]))
+
+        self.assertEqual(self.review(assess)["route"], "summarize")
+        self.assertEqual(len(self.calls), 1)
+        system, data = self.calls[0]
+        self.assertIn("分母", system)
+        self.assertEqual(data["ratio_sources"], {"E3": "比例原文"})
+        self.assertIn("20% of evaluated pairs", data["evidence"])
+        self.assertEqual(self.audit["requested"], [1])
+        self.assertEqual(self.audit["visible"], [1, 3])
+        self.assertIn(3, self.state["issue_ledger"][0]["refs"])
+
     def test_purpose_change_invalidates_approval(self):
         result = self.review()
         self.state["purpose"] = "paper_review"
@@ -221,6 +244,128 @@ class FinalReviewTests(TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.audit["failure"], "记录校验")
         self.assertNotIn("approval", self.state)
+
+    def test_trailing_commas_only_no_additional_review(self):
+        def respond(system, text):
+            self.assess(system, text)
+            return '{"verdict":"PASS","covers_request":true,"coverage":[[1,]],"reason":"保留,}",}'
+        self.assertEqual(self.review(respond)["route"], "deliver")
+        self.assertEqual(self.audit["reason"], "保留,}")
+        self.assertEqual(self.audit["local_corrections"], ["JSON 尾逗号"])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unlocated_issue_corrects_position_only_before_edit(self):
+        self.blocks.append("下一步调用【E1】。")
+        responses = iter([dict(verdict="REWORK", issues=[dict(goal=1, reason="缺恢复步骤", requires_source=True)]),
+                          dict(blocks=["B2"])])
+        result = self.review(lambda *_: json.dumps(next(responses)))
+        self.assertEqual(result["route"], "summarize")
+        self.assertEqual(self.state["revision_count"], 1)
+        item, = self.state["issue_ledger"]
+        self.assertEqual((item["block"], item["reason"], item["requires_source"]), (2, "缺恢复步骤", True))
+        self.assertNotIn("approval", self.state)
+
+    def test_location_cannot_drop_issue_or_escalate_decision(self):
+        self.blocks.append("第二段【E2】")
+        responses = iter([dict(verdict="REWORK", issues=[dict(goal=1, reason="缺恢复步骤")]),
+                          dict(blocks=[2], verdict="PASS")])
+        self.assertEqual(self.review(lambda *_: json.dumps(next(responses)))["route"], "end")
+        self.assertEqual(self.audit["failure"], "问题定位")
+        self.assertEqual(self.audit["correction"]["status"], "未通过")
+        self.assertNotIn("revision_count", self.state)
+
+    def test_location_requires_budget_for_both_correction_and_edit(self):
+        self.blocks.append("第二段【E2】")
+        self.limit.allowance = Allowance(dict(max_model_calls=1), {})
+        def respond(system, text):
+            self.assess(system, text)
+            return json.dumps(dict(verdict="REWORK", issues=[dict(goal=1, reason="缺步骤")]))
+        self.assertEqual(self.review(respond)["route"], "end")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("额度", self.state["withheld"])
+
+    def test_bad_correction_rejected_without_third_call(self):
+        for reply in (dict(coverage=[[2]]), dict(coverage=[[1]], verdict="PASS"),
+                      dict(coverage=[[1]], approved_blocks=[1]), dict(coverage=[[1]], resolutions=[])):
+            with self.subTest(reply=reply):
+                self.setUp()
+                responses = iter([dict(verdict="PASS", covers_request=True, coverage=[["E1"]]), reply])
+                result = self.review(lambda *_: json.dumps(next(responses)))
+                self.assertEqual(result["route"], "end")
+                self.assertEqual(self.audit["correction"]["status"], "未通过")
+                self.assertNotIn("approval", self.state)
+
+    def test_snapshot_change_during_mapping_repair_invalidates_result(self):
+        def respond(system, text):
+            if "仅补正" in system:
+                self.rows[0]["text"] = "changed"
+                return '{"coverage":[[1]]}'
+            return '{"verdict":"PASS","covers_request":true,"coverage":[["E1"]]}'
+        self.assertEqual(self.review(respond)["route"], "end")
+        self.assertIn("依据发生变化", self.state["withheld"])
+        self.assertNotIn("approval", self.state)
+
+    def test_all_location_decisions_required_before_mutating_any_issue(self):
+        self.blocks.append("准备动作【E2】。")
+        responses = iter([dict(verdict="REWORK", issues=[dict(reason="缺少恢复步骤"),
+                                                        dict(reason="没有说何时写回")]),
+                          dict(blocks=[1, None])])
+        result = self.review(lambda *_: json.dumps(next(responses)))
+        self.assertEqual(result["route"], "end")
+        self.assertEqual([i["block"] for i in self.state["issue_ledger"]], [None, None])
+        self.assertNotIn("revision_count", self.state)
+
+    def test_missing_primary_evidence_stays_unpublished_without_support(self):
+        self.blocks.append("无引用结论。")
+        self.state["requirements"][0]["kind"] = "mechanism"
+        def respond(system, text):
+            self.assess(system, text)
+            if "只核对已有草稿" in system:
+                return '{"support":[null]}'
+            return json.dumps(dict(verdict="PASS", covers_request=True, coverage=[[2]]))
+        self.assertEqual(self.review(respond)["route"], "end")
+        self.assertIn("缺少原文依据", self.state["withheld"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.audit["correction"]["status"], "未通过")
+
+    def test_omitted_support_links_original_cited_paragraph_only(self):
+        self.rows[0]["text"] = "Checkpoint progress and faithfully resume after handoffs."
+        self.blocks = ["持久化检查点允许跨上下文恢复【E1】。", "因此重启后先恢复最近一次检查点。"]
+        self.state["requirements"][0].update(id=5, text="重启时如何恢复", kind="mechanism")
+        support = dict(block=1, ref="E1", quote="Checkpoint progress and faithfully resume",
+                       reason="第一段给出第二段恢复操作所依赖的检查点机制。")
+        responses = iter([dict(verdict="PASS", covers_request=True, coverage=[[2]]), dict(support=[support])])
+        result = self.review(lambda *_: json.dumps(next(responses)))
+        self.assertEqual(result["route"], "deliver")
+        self.assertEqual(result["summary"], "\n\n".join(self.blocks))
+        self.assertEqual(self.audit["unsupported_goals"], [5])
+        self.assertEqual(self.audit["checks"][0]["blocks"], ["B2", "B1"])
+        self.assertEqual(self.audit["correction"]["support"], {5: dict(block=1, ref="E1")})
+        status, text = deliver_node(result, **self.common)["result"]
+        self.assertEqual((status, text), ("已完成", result["summary"]))
+
+    def test_support_must_be_verbatim_visible_and_already_cited_by_selected_block(self):
+        support = dict(block=1, ref="E1", quote="alpha alpha alpha", reason="来源已有原文")
+        for delta in (dict(quote="not in this source"), dict(block=2), dict(ref="E99"),
+                      dict(reason=""), dict(ref="E2"), dict(verdict="PASS")):
+            with self.subTest(delta=delta):
+                self.setUp()
+                self.blocks = ["机制【E1】。", "缺依据。", "另一处【E2】。"]
+                self.state["requirements"][0]["kind"] = "mechanism"
+                responses = iter([dict(verdict="PASS", covers_request=True, coverage=[[2]]),
+                                  dict(support=[dict(support, **delta)])])
+                self.assertEqual(self.review(lambda *_: json.dumps(next(responses)))["route"], "end")
+                self.assertNotIn("approval", self.state)
+                self.assertEqual(self.audit["correction"]["status"], "未通过")
+
+    def test_limited_approval_cannot_expand_during_correction(self):
+        self.blocks.append("未批准【E2】。")
+        responses = iter([dict(verdict="LIMITED", approved_blocks=[1], coverage=[["E1"]]),
+                          dict(coverage=[[1, 2]])])
+        result = self.review(lambda *_: json.dumps(next(responses)))
+        self.assertEqual(result["route"], "deliver")
+        self.assertNotIn("未批准", result["summary"])
+        self.assertEqual(self.state["approval"]["verdict"], "LIMITED")
 
     def test_unaffordable_batches_fail_before_any_model_call(self):
         self.config.update(max_input_tokens=5800)

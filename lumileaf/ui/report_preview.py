@@ -1,32 +1,22 @@
 """Display one private, self-contained report and export that exact document."""
 from pathlib import Path
+import re
 
-from PySide6.QtCore import QMarginsF, QTemporaryDir, QTimer, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QColor, QPageLayout, QPageSize
-from PySide6.QtWidgets import QLabel, QStackedWidget
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
-from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtCore import QBuffer, QIODevice, QMarginsF, QTemporaryDir, QTimer, Qt, Signal, Slot
+from PySide6.QtGui import QPageLayout, QPageSize, QPdfWriter
+from PySide6.QtWidgets import QLabel, QStackedWidget, QTextBrowser
 from shiboken6 import isValid
 
 from lumileaf.research_agent.storage import atomic_write
+from .webengine import webengine_available
 
 
-class _ReportPage(QWebEnginePage):
-    def __init__(self, path, parent):
-        super().__init__(parent)
-        self.source = QUrl.fromLocalFile(str(path))
-        for attr in ("LocalContentCanAccessFileUrls", "LocalContentCanAccessRemoteUrls",
-                     "JavascriptCanOpenWindows", "AllowRunningInsecureContent", "LocalStorageEnabled"):
-            self.settings().setAttribute(getattr(QWebEngineSettings.WebAttribute, attr), False)
-        self.settings().setAttribute(QWebEngineSettings.WebAttribute.PrintElementBackgrounds, True)
-
-    def acceptNavigationRequest(self, url, kind, main_frame):
-        target = QUrl(url)
-        target.setFragment(None)
-        return main_frame and target == self.source
-
-    def createWindow(self, kind):
-        return None
+def _static_html(body):
+    """Expand disclosures and show diagram sources in Qt's rich-text subset."""
+    body = body.replace("<small>点击图示放大</small>", "")
+    body = re.sub(r'<div class="figure">(.*?)</div>', r'<pre>\1</pre>', body, flags=re.S)
+    body = re.sub(r"<summary>([^<]+)</summary>", r"<h3>\1</h3>", body)
+    return body
 
 
 class ReportPreview(QStackedWidget):
@@ -46,17 +36,23 @@ class ReportPreview(QStackedWidget):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.addWidget(self.status)
-        self.web = QWebEngineView()
-        self.web.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
-        self.web.setAcceptDrops(False)
-        self.web.setMinimumSize(0, 0)
-        page = _ReportPage(self.path, self.web)
-        page.setBackgroundColor(QColor(background))
-        self.web.setPage(page)
-        self.addWidget(self.web)
-        self.web.loadFinished.connect(self._loaded)
-        self.web.urlChanged.connect(self._location)
-        self.web.renderProcessTerminated.connect(lambda *_: self._failed("报告显示进程已退出，请重新打开报告。"))
+        self.web = None
+        self.reader = None
+        if webengine_available():
+            from .report_web import report_view
+            self.web = report_view(self.path, background)
+            self.addWidget(self.web)
+            self.web.loadFinished.connect(self._loaded)
+            self.web.urlChanged.connect(self._location)
+            self.web.renderProcessTerminated.connect(lambda *_: self._failed("报告显示进程已退出，请重新打开报告。"))
+        else:
+            self.reader = QTextBrowser()
+            self.reader.setOpenLinks(False)
+            self.reader.setAcceptDrops(False)
+            self.reader.anchorClicked.connect(self._location)
+            self.reader.setAccessibleName("研究报告 · 静态预览")
+            self.reader.setToolTip("当前环境使用静态预览，导出 HTML 可查看交互图表。")
+            self.addWidget(self.reader)
         self.tools = []
         self.ready = False
         self.failure = ""
@@ -72,7 +68,15 @@ class ReportPreview(QStackedWidget):
         if kind == "error":
             self._failed(result)
             return
-        self.tools = list(result[1:])
+        self.tools = list(result[2:])
+        if self.reader is not None:
+            self.reader.document().setDefaultStyleSheet(
+                "table {border-collapse: collapse} td, th {border: 1px solid #8494a3; padding: 5px}"
+                "pre {white-space: pre-wrap} h2 {margin-top: 18px}")
+            self.reader.setHtml(_static_html(result[1]))
+            self.setCurrentWidget(self.reader)
+            self._ready("静态预览 · 交互图表请导出 HTML 查看")
+            return
         # The loading label stays on top until the report is ready. Allow the
         # offscreen Chromium page to lay out SVG and resolve pending fonts.
         self.web.page().setVisible(True)
@@ -82,6 +86,8 @@ class ReportPreview(QStackedWidget):
         fragment = url.fragment()
         if fragment.startswith("e") and fragment[1:].isdigit():
             self.citation.emit(int(fragment[1:]))
+        elif self.reader is not None and fragment:
+            self.reader.scrollToAnchor(fragment)
 
     def _failed(self, reason):
         self.poll.stop()
@@ -119,10 +125,13 @@ class ReportPreview(QStackedWidget):
         if diagrams == "0" and "Mermaid" in self.tools:
             self.tools.remove("Mermaid")
             self.tools.append("时序图或流程图未能绘制，已保留源文")
-        self.ready = True
         self.setCurrentWidget(self.web)
         self.web.page().setVisible(self.web.isVisible())
-        self.rendered.emit(" · ".join(self.tools) or "内置排版")
+        self._ready(" · ".join(self.tools) or "内置排版")
+
+    def _ready(self, description):
+        self.ready = True
+        self.rendered.emit(description)
         if self.pending:
             path, self.pending = self.pending, None
             self.export(path)
@@ -142,7 +151,16 @@ class ReportPreview(QStackedWidget):
             self.printing = True
             layout = QPageLayout(QPageSize(QPageSize.PageSizeId.A4), QPageLayout.Orientation.Portrait,
                                  QMarginsF(14, 15, 14, 15), QPageLayout.Unit.Millimeter)
-            self.web.page().printToPdf(lambda data: self._save(path, bytes(data)), layout)
+            if self.reader is not None:
+                buffer = QBuffer()
+                buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+                writer = QPdfWriter(buffer)
+                writer.setPageLayout(layout)
+                self.reader.document().print_(writer)
+                del writer
+                self._save(path, bytes(buffer.data()))
+            else:
+                self.web.page().printToPdf(lambda data: self._save(path, bytes(data)), layout)
         else:
             self._save(path)
 
@@ -157,4 +175,5 @@ class ReportPreview(QStackedWidget):
         except (OSError, ValueError) as exc:
             self.exported.emit("error", f"报告导出失败\n{path}\n{exc}")
             return
-        self.exported.emit("done", (path, *self.tools))
+        tools = ["静态排版 · 交互图表请导出 HTML 查看"] if self.reader and pdf is not None else self.tools
+        self.exported.emit("done", (path, *tools))

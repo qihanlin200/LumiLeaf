@@ -70,6 +70,20 @@ class IncrementalReviewTests(TestCase):
         self.assertIn("未复审", quality_text(self.state))
         self.assertNotIn("终审通过", quality_text(self.state))
 
+    def test_locate_then_revise_only_the_identified_block(self):
+        self.issue.pop("block")
+        result = self.review(self.reject, dict(blocks=[2]))
+        self.assertEqual(result["route"], "summarize")
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotIn("evidence", self.calls[1][1])
+        result = self.edit()
+        self.assertEqual(self.edit_request["editable"], ["B2"])
+        status, text = deliver_node(result, **self.common)["result"]
+        self.assertEqual(status, "已完成")
+        self.assertEqual(text, "\n\n".join([self.blocks[0], "更正为五【E2】", *self.blocks[2:]]))
+        self.assertEqual(self.state["publication"]["verdict"], "REVISED")
+        self.assertIn("未复审", quality_text(self.state))
+
     def repair(self, *replies):
         self.assertEqual(self.review(self.reject)["route"], "summarize")
         self.requests = []

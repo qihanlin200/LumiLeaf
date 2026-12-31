@@ -32,6 +32,9 @@ from .skills import SKILLS, WORKFLOW_SKILLS
 from .domain_registry import load_domain_skill
 from .capabilities import method_profile
 from .search import SEARCH_ENGINES, read_public_source, retrieve_web_evidence, search_web
+from .search_ranking import ranked_candidates
+from .search_provenance import UNKNOWN
+from .memory import versions
 from .catalog import is_catalog_question, named_document
 from .materials import supplement_refs
 from .operations import local_passages, search_academic, traced_model, model_error
@@ -140,9 +143,26 @@ def execute(run, sources, config, key, theme, limit, emit, *, model=complete, ac
             state["closing"] = True
         state["usage"] = limit.allowance.snapshot()
         state["search_usage"] = limit.allowance.channel_usage()
+        state["search_responses"] = limit.allowance.search_responses()
         state["timing"] = limit.timing(phase)
         # Qt queues Python objects by reference. Send an independent snapshot.
         emit("workflow", (deepcopy(state), deepcopy(evidence)))
+
+    if "_search_record" in run:
+        # This is a local read of a validated record. It needs neither a graph nor a configured model.
+        limit.before_dispatch()
+        record = run.pop("_search_record")
+        live = versions(run["scope"])
+        if any(not v or live.get(k) != v for k, v in record.get("versions", {}).items()):
+            record = {}
+        state.update(mode="chat", source="history", search_record_id=record.get("id"))
+        answer = UNKNOWN
+        if record:
+            label = "Run " + record["id"][:8]
+            emit("trace", "核对检索记录 · " + label)
+            answer = label + "\n\n" + record["text"]
+        publish("完成")
+        return "已完成", answer
 
     def call(system, text, stream=lambda _: None, *, send=emit, stage=None):
         limit.check()
@@ -192,7 +212,7 @@ def execute(run, sources, config, key, theme, limit, emit, *, model=complete, ac
         if fn is search_web or academic is search_academic:
             kwargs["timeout"] = limit.timeout(channel, 90 if fn is search_web else 5)
         start = monotonic()
-        result = fn(*args, **kwargs)
+        result = limit.allowance.observe_search(channel, fn, *args, **kwargs)
         limit.observed(channel, monotonic() - start)
         return result
 
@@ -219,7 +239,8 @@ def execute(run, sources, config, key, theme, limit, emit, *, model=complete, ac
                     engine = "bing"
                 search = partial(search_once, send, search_web, engine=engine)
                 if reader:
-                    results.extend(brightdata.read_pages(search(query)[:policy["max_web_reads"]], query, reader, limit, send))
+                    hits = ranked_candidates(query, search(query))
+                    results.extend(brightdata.read_pages(hits[:policy["max_web_reads"]], query, reader, limit, send))
                 else:
                     results.extend(retrieve_web_evidence(query, limit, send, search=search, maximum=policy["max_web_reads"],
                                                          questions=[q.get("text", "") for q in state.get("questions", [])
@@ -264,7 +285,7 @@ def execute(run, sources, config, key, theme, limit, emit, *, model=complete, ac
             except (Exhausted, httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
                 send("trace", "学术检索 · 保留已有候选，未取得下一页")
         count = 0
-        for item in combined.values():
+        for item in ranked_candidates(query, combined.values()):
             if count < target and item.get("pdf_urls"):
                 item = read_public_source(item, query, limit)
                 count += int(item.get("level") == "原文")

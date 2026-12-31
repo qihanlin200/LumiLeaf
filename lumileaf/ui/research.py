@@ -11,7 +11,7 @@ import shutil
 from uuid import uuid4
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QRunnable, QSignalBlocker, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QTabBar,
     QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTabWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -35,11 +35,14 @@ from lumileaf.research_agent.outcome import outcome_sections
 from lumileaf.research_agent.report_format import report_title, section_title, source_labels, visual_markdown
 from lumileaf.research_agent.report_tools import comparisons
 from lumileaf.ui.report_charts import chart_widget
-from lumileaf.ui.research_activity import ModelOutput, ResearchThinking, WorkflowPanel
-from lumileaf.research_agent.service import execute_run, prepare_run, resume_policy
+from lumileaf.ui.webengine import webengine_available
+from lumileaf.ui.research_activity import ModelOutput, ResearchThinking, WorkflowPanel, task_preview
+from lumileaf.ui.research_navigation import TurnNavigation, turn_question
+from lumileaf.research_agent.service import execute_run, prepare_run, resume_policy, turn_request
 from lumileaf.research_agent.restart import resolve_restart, label as restart_label
 from lumileaf.research_agent.memory import validate_history
-from lumileaf.research_agent.notebook import Notebook, rows as memory_rows
+from lumileaf.research_agent import search_provenance
+from lumileaf.research_agent.notebook import Notebook
 from lumileaf.ui.research_memory import MemoryPage
 from lumileaf.ui.memory_panels import PersonalMemory
 from lumileaf.research_agent.storage import (ResearchStore, identify_evidence, in_session,
@@ -79,17 +82,36 @@ class DiscussionScroll(QScrollArea):
     def __init__(self):
         super().__init__()
         self.anchor = None
+        self.align_question = False
+        self.bottom_space = 0
         self.reveal = QTimer(self)
         self.reveal.setSingleShot(True)
         self.reveal.timeout.connect(self.reveal_message)
         bar = self.verticalScrollBar()
         bar.rangeChanged.connect(self.schedule_reveal)
-        bar.actionTriggered.connect(self.stop_following)
+        bar.actionTriggered.connect(self.scroll_action)
         bar.sliderPressed.connect(self.stop_following)
 
-    def follow_message(self, widget, *, bottom=False):
+    def scroll_action(self):
+        bar = self.verticalScrollBar()
+        if bar.sliderPosition() != bar.value():
+            self.stop_following()
+
+    def follow_message(self, widget, *, bottom=False, align_question=False):
+        self.align_question = align_question
+        if not align_question:
+            self.set_bottom_space(0)
         self.anchor = (widget, bottom, None)
         self.schedule_reveal()
+
+    def set_bottom_space(self, height):
+        # A short final answer still needs room for its question to reach the top.
+        if self.bottom_space != height:
+            layout = self.widget().layout()
+            margins = layout.contentsMargins()
+            margins.setBottom(margins.bottom() - self.bottom_space + height)
+            self.bottom_space = height
+            layout.setContentsMargins(margins)
 
     def follow_bottom(self):
         # Anchor to the conversation itself while more history and rich text load.
@@ -110,6 +132,7 @@ class DiscussionScroll(QScrollArea):
 
     def stop_following(self):
         self.anchor = None
+        self.align_question = False
         self.reveal.stop()
 
     def schedule_reveal(self):
@@ -124,10 +147,15 @@ class DiscussionScroll(QScrollArea):
             return
         target, bottom, fraction = self.anchor
         top = target.mapTo(self.widget(), target.rect().topLeft()).y()
-        # Keep the question and the start of a long reply visible as the layout grows.
+        # A jump to a question uses its top. Live output follows the end of the turn.
         offset = top + target.height() - self.viewport().height() + 16 if bottom else top - 12
         if fraction is not None:
             offset += round(target.height() * fraction)
+        if self.align_question:
+            layout = self.widget().layout()
+            last = layout.itemAt(layout.count()-2).widget()  # Final item is the stretch.
+            bottom = last.geometry().bottom()+1 + layout.contentsMargins().bottom() - self.bottom_space
+            self.set_bottom_space(max(0, offset + self.viewport().height() - bottom))
         self.verticalScrollBar().setValue(max(0, offset))
 
     def eventFilter(self, watched, event):
@@ -142,7 +170,7 @@ class DiscussionScroll(QScrollArea):
         if event.pixelDelta().isNull():
             angle = event.angleDelta().y()
             pixels = round(angle * QApplication.wheelScrollLines() * bar.singleStep() / 120)
-        if pixels:
+        if (pixels > 0 and bar.value() > bar.minimum()) or (pixels < 0 and bar.value() < bar.maximum()):
             self.stop_following()
             bar.setValue(bar.value() - pixels)
         # QScrollArea's default wheel handler redispatches to a scrollbar.
@@ -174,7 +202,85 @@ class DiscussionAction(QPushButton):
             self.refresh_icon()
 
 
+class DiscussionReply(WrappedOverviewLabel):
+    """Skip QLabel's expensive guesses at the ideal width of a full-width rich reply."""
+    def __init__(self):
+        super().__init__()
+        self.mounting = False
+        self._needs_measure = True
+        self._heights = {}
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setWordWrap(True)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+
+    def setText(self, text):
+        if text and not self.text():
+            # Create QLabel's rich text control with one blank line. Otherwise
+            # Qt lays out the entire first reply while initializing the control.
+            QLabel.setText(self, " ")
+            QLabel.heightForWidth(self, self.width())
+        if text != self.text():
+            self._heights.clear()
+        super().setText(text)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange, QEvent.Type.DevicePixelRatioChange):
+            self._heights.clear()
+            self.update_wrapped_height()
+
+    def heightForWidth(self, width):
+        # The row is given the viewport width before it is shown. During
+        # insertion Qt also asks for speculative widths (even a single pixel).
+        # Measure the assigned width and resume normal negotiation on resize.
+        if self.mounting and width != self.width():
+            return max(1, self.minimumHeight())
+        # Qt alternates between candidate widths while settling the splitter
+        # and scrollbar. A new width still needs the exact wrapped height.
+        if width in self._heights:
+            return max(self.minimumHeight(), self._heights[width])
+        height = super().heightForWidth(width)
+        # QLabel clamps to the current minimum. A wider column may be shorter
+        # once resizeEvent clears that minimum, so never cache a clamped value.
+        if height > self.minimumHeight():
+            if len(self._heights) >= 8:
+                self._heights.clear()
+            self._heights[width] = height
+        return height
+
+    def sizeHint(self):
+        return QSize(1, self.minimumHeight())
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def update_wrapped_height(self):
+        self._needs_measure = not self.isVisible()
+        if not self._needs_measure:
+            super().update_wrapped_height()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._needs_measure:
+            self.update_wrapped_height()
+
+
 class DiscussionQuestion(WrappedOverviewLabel):
+    def highlight(self):
+        if not hasattr(self, "flash"):
+            self.flash = QTimer(self, singleShot=True, interval=1050)
+            self.flash.timeout.connect(self.update)
+        self.flash.start()
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if hasattr(self, "flash") and self.flash.isActive():
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QColor(theme_color("#66ddda")))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 10, 10)
+
     def minimumSizeHint(self):
         hint = super().minimumSizeHint()
         hint.setWidth(0)
@@ -207,6 +313,11 @@ class DiscussionAvatar(QLabel):
         theme = get_theme(current_theme())
         avatar = theme.user_avatar if self.user else theme.avatar
         size = QSize(30, 30)
+        key = f"lumileaf-discussion-avatar/{theme.identifier}/{self.user}/{avatar}/{self.devicePixelRatioF()}"
+        cached = QPixmapCache.find(key)
+        if cached is not None:
+            self.setPixmap(cached)
+            return
         if self.user:
             pixmap = QIcon(str(avatar)).pixmap(size, self.devicePixelRatioF()) if avatar else QPixmap()
             if pixmap.isNull():
@@ -222,10 +333,12 @@ class DiscussionAvatar(QLabel):
             painter.setClipPath(clip)
             painter.drawPixmap(0, 0, pixmap)
             painter.end()
-            self.setPixmap(rounded)
+            pixmap = rounded
         else:
             icon = QIcon(str(avatar)) if avatar else menu_symbol_icon("research", color="#66ddda")
-            self.setPixmap(icon.pixmap(size, self.devicePixelRatioF()))
+            pixmap = icon.pixmap(size, self.devicePixelRatioF())
+        QPixmapCache.insert(key, pixmap)
+        self.setPixmap(pixmap)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -274,13 +387,13 @@ class ReportExportJob(QRunnable):
     def run(self):
         tools = []
         try:
-            from lumileaf.ui.research_html import visual_report
-            html = visual_report(self.snapshot, tools, theme=self.theme, size=self.size)
+            from lumileaf.ui.research_html import report_documents
+            html, body = report_documents(self.snapshot, tools, theme=self.theme, size=self.size)
             atomic_write(self.path, html)
         except Exception as exc:
             self.events.update.emit("error", f"报告排版失败\n{exc}")
             return
-        self.events.update.emit("done", (self.path, *tools))
+        self.events.update.emit("done", (self.path, body, *tools))
 
 
 class CheckpointJob(QRunnable):
@@ -311,7 +424,7 @@ class SideQuestionJob(QRunnable):
         super().__init__()
         self.events = ResearchEvents()
         self.owner = run["id"], message["id"], run["epoch"], len(run["trace"]) - 1
-        self.args = snapshot_question(run, message), config, key, limit
+        self.args = snapshot_question(run, message, config), config, key, limit
 
     def run(self):
         details = {}
@@ -376,11 +489,14 @@ class ResearchWorkspace(QWidget):
         self.visible_session = None
         self.preference_path = self.path.with_name("research-preferences.txt")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 8, 0)
+        gutter = 8
+        layout.setContentsMargins(gutter, gutter, gutter, gutter)
         self.split = QSplitter()
+        self.split.setObjectName("ResearchSplit")
+        self.split.setHandleWidth(gutter)
         self.split.setChildrenCollapsible(False)
         layout.addWidget(self.split)
-        left, left_layout = self.pane("LibraryPanel")
+        left, left_layout = self.pane("ResearchTopics")
         add = button("＋ 新建课题", self.create_space, "ResearchNewTopic")
         add.setAccessibleName("新建课题")
         self.topic_search, self.search_icon = sidebar_header(
@@ -447,22 +563,31 @@ class ResearchWorkspace(QWidget):
         self.discussion_space.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         conversation = QWidget()
         self.turn_layout = QVBoxLayout(conversation)
-        self.turn_layout.setContentsMargins(18, 20, 18, 16)
+        self.turn_layout.setContentsMargins(36, 20, 18, 16)
         self.turn_layout.setSpacing(24)
         self.turn_layout.addStretch()
         self.turn_rows = {}
+        self._recent_turns = {}
         self.open_at_bottom = False
         self.discussion_limit = 2
+        self.discussion_end = None
         self.activity_streams = {}
         self.discussion_loader = QTimer(self)
         self.discussion_loader.setSingleShot(True)
         self.has_earlier_turns = False
-        self.discussion_loader.timeout.connect(self.load_earlier_turns)
+        self.discussion_loader.timeout.connect(self.load_more_turns)
         bar = self.discussion_space.verticalScrollBar()
-        bar.valueChanged.connect(self.request_earlier_turns)
-        bar.rangeChanged.connect(self.request_earlier_turns)
+        bar.valueChanged.connect(self.track_live_scroll)
+        bar.sliderReleased.connect(self.track_live_scroll)
+        bar.valueChanged.connect(self.request_more_turns)
+        bar.rangeChanged.connect(self.request_more_turns)
         self.report_turn = None
         self.discussion_space.setWidget(conversation)
+        self.turn_navigation = TurnNavigation(self.discussion_space.viewport(), self.turn_excerpt)
+        self.turn_navigation.selected.connect(self.jump_to_turn)
+        self.turn_navigation.bookmarkRequested.connect(self.toggle_turn_bookmark)
+        bar.valueChanged.connect(self.sync_turn_navigation)
+        bar.rangeChanged.connect(self.sync_turn_navigation)
         work.addWidget(self.discussion_space, 1)
         self.chat = ResearchHistory()
         self.chat.anchorClicked.connect(self.open_detail)
@@ -533,24 +658,24 @@ class ResearchWorkspace(QWidget):
         self.skill_picker.manage_requested.connect(self.manage_capabilities)
 
         self.detail_slot = QStackedWidget()
+        self.detail_slot.setObjectName("ResearchDetails")
         self.detail_slot.setMinimumWidth(265)
         self.split.addWidget(self.detail_slot)
         self.detail = QWidget()
-        self.detail.setObjectName("ChatPanel")
         self.detail_slot.addWidget(self.detail)
         self.detail_slot.addWidget(self.memory_page.detail)
         details = QVBoxLayout(self.detail)
         details.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("ResearchDetailTabs")
         self.tabs.tabBar().setObjectName("ResearchSidebarTabs")
         self.detail_expand = WorkRailButton("expand", "加宽右侧栏")
-        self.detail_expand.ICON_SIZE = 16
-        self.detail_expand.setFixedSize(30, 30)
+        self.detail_expand.setFixedSize(self.sidebar_toggle.size())
         self.detail_expand.setCheckable(True)
         self.detail_expand.toggled.connect(self.expand_detail)
         corner = QWidget()
         corner_layout = QHBoxLayout(corner)
-        corner_layout.setContentsMargins(0, 0, 5, 0)
+        corner_layout.setContentsMargins(0, 0, 0, 0)
         corner_layout.addWidget(self.detail_expand)
         self.tabs.setCornerWidget(corner)
         self.workflow_panel = WorkflowPanel()
@@ -681,6 +806,8 @@ class ResearchWorkspace(QWidget):
             self.close_detail()
 
     def set_sidebar_collapsed(self, collapsed):
+        if self.discussion_space.isVisible() and not self.discussion_space.anchor:
+            self.discussion_space.keep_visible_section()
         if self.report_scroll.isVisible() and self.report_scroll.widget():
             self.report_scroll.keep_visible_section()
         self.detail_slot.setVisible(not collapsed and not self.memory.isChecked())
@@ -760,7 +887,7 @@ class ResearchWorkspace(QWidget):
         tree.setItemWidget(topic, 1, add)
         for session in space["sessions"]:
             self.add_session_item(topic, session)
-        topic.setExpanded(False)
+        topic.setExpanded(True)
 
     def add_session_item(self, topic, session):
         child = QTreeWidgetItem(topic, [session["name"]])
@@ -768,6 +895,7 @@ class ResearchWorkspace(QWidget):
         child.setToolTip(0, session["name"] + " · 双击重命名，右键管理会话")
 
     def refresh_space_icons(self):
+        self.discard_recent_turns()
         self.search_icon.setIcon(menu_symbol_icon("search"))
         self.memory.setIcon(menu_symbol_icon("book"))
         self.work_tabs.setTabIcon(self.memory_tab, menu_symbol_icon("layers"))
@@ -819,8 +947,14 @@ class ResearchWorkspace(QWidget):
         space = self.spaces[row] if 0 <= row < len(self.spaces) else None
         records = self.notebook.records(space)
         if space:
-            count = len(memory_rows(records))
-            current = len(memory_rows(records, space.get("session_id")))
+            # Count distinct entries without building the complete memory view.
+            all_ids, session_ids = set(), set()
+            for record in records.values():
+                ids = {item["id"] for item in record["items"]}
+                all_ids.update(ids)
+                if record["session"] == space.get("session_id"):
+                    session_ids.update(ids)
+            count, current = len(all_ids), len(session_ids)
             self.work_tabs.setTabToolTip(self.memory_tab, f"课题共 {count} 条记忆，当前会话 {current} 条")
         else:
             self.work_tabs.setTabToolTip(self.memory_tab, "研究记忆")
@@ -926,6 +1060,7 @@ class ResearchWorkspace(QWidget):
             space["runs"] = runs
             space["sessions"] = sessions
             return
+        self.discard_recent_turns(space["id"])
         self.refresh_sessions()
         if self.visible_space is space:
             self.composer.clear()
@@ -955,6 +1090,7 @@ class ResearchWorkspace(QWidget):
             return
         if self.visible_space is space:
             self.close_detail()
+        self.discard_recent_turns(space["id"])
         PaperCache.discard(space["id"])
         self.remove_download_cache(space)
         with QSignalBlocker(self.space_list):
@@ -1027,11 +1163,9 @@ class ResearchWorkspace(QWidget):
         if not number and self.has_report(run):
             self.open_detail(QUrl(f"research-report:{index}"))
             return
-        self.discussion_limit = max(self.discussion_limit, len(space["runs"])-index)
         self.work_tabs.setCurrentIndex(0)
+        self.jump_to_turn(rid, show_details=False)
         self.show_detail((run, number or None, None if number else "answer"), self.content)
-        if rid in self.turn_rows:
-            self.discussion_space.follow_message(self.turn_rows[rid][0])
 
     def edit_memory(self, scope):
         space = self.selected()
@@ -1138,6 +1272,7 @@ class ResearchWorkspace(QWidget):
 
     def discard_session_context(self, key, removed):
         """Drop per-session state and cached views, including tabs that are not visible."""
+        self.discard_recent_turns(*key)
         self.drafts = {k: v for k, v in self.drafts.items() if k[:2] != key}
         getattr(self.window.skill_library, "turns", {}).pop(key, None)
         self.expanded_trace = {k for k in self.expanded_trace if k[0] not in removed}
@@ -1174,7 +1309,12 @@ class ResearchWorkspace(QWidget):
             self.work_tabs.setCurrentIndex(0)
         # Clicking the already selected session does not emit currentItemChanged.
         if item.parent() and item is self.space_list.currentItem() and self.work_tabs.currentIndex() == 0:
+            if self.discussion_end is not None:
+                self.discussion_end = None
+                self.discussion_limit = 2
+                self.render_discussion(self.selected())
             self.discussion_space.follow_bottom()
+            self.sync_turn_navigation()
 
     def select_topic_item(self, item):
         if item is None:
@@ -1185,7 +1325,10 @@ class ResearchWorkspace(QWidget):
             previous = space["session_id"]
             if previous != session["id"]:
                 space["session_id"] = session["id"]
-                if not self.save():
+                try:
+                    self.store.save_selection(self.spaces)
+                except OSError:
+                    self.window.statusBar().showMessage("会话选择保存失败，请检查存储空间。")
                     space["session_id"] = previous
                     with QSignalBlocker(self.space_list):
                         self.space_list.setCurrentRow(self.spaces.index(self.visible_space))
@@ -1194,7 +1337,7 @@ class ResearchWorkspace(QWidget):
         # A tab change can restore tree focus to another column of the same session.
         if space and space is self.visible_space and space["session_id"] == self.visible_session:
             return
-        self.switch_space()
+        self.switch_space(selected_item=item if item.parent() else None)
 
     def refresh_sessions(self, *, reveal=False):
         tree = self.space_list
@@ -1214,15 +1357,18 @@ class ResearchWorkspace(QWidget):
         self.filter_spaces(self.topic_search.text())
         tree.viewport().update()
 
-    def switch_space(self, *, save_draft=True):
+    def switch_space(self, *, save_draft=True, selected_item=None):
         if self.memory.isChecked():
             self.memory.setChecked(False)
             with QSignalBlocker(self.work_tabs):
                 self.work_tabs.setCurrentIndex(0)
         self.discussion_space.stop_following()
+        self.discussion_space.set_bottom_space(0)
         self.discussion_loader.stop()
         self.has_earlier_turns = False
         self.discussion_limit = 2
+        self.discussion_end = None
+        self.turn_navigation.set_turns([], ())
         self.report_turn = None
         self.report_snapshot = None
         self.subtask_timer.stop()
@@ -1235,8 +1381,18 @@ class ResearchWorkspace(QWidget):
                 if choices:
                     self.drafts[(self.visible_space["id"], self.visible_session, identifier)] = (
                         choices.selected, choices.entry.text())
-        self.visible_space = self.selected()
-        self.refresh_sessions(reveal=True)
+        selected = self.selected()
+        same_topic = selected is self.visible_space
+        if self.visible_space and (not same_topic or self.visible_session != selected["session_id"]):
+            self.park_discussion()
+        self.visible_space = selected
+        if selected_item is None:
+            self.refresh_sessions(reveal=True)
+        else:
+            # Pure navigation changes no titles, running states or search matches.
+            self.update_memory_count()
+            selected_item.parent().setExpanded(True)
+            self.space_list.scrollToItem(selected_item)
         self.visible_session = self.visible_space["session_id"] if self.visible_space else None
         key = (self.visible_space["id"], self.visible_session) if self.visible_space else None
         text, bindings = self.drafts.get(key, ("", {}))
@@ -1246,7 +1402,8 @@ class ResearchWorkspace(QWidget):
         self.detail_run = None
         self.open_at_bottom = True
         self.close_detail()
-        self.refresh_sources()
+        if not same_topic or selected_item is None:
+            self.refresh_sources()
         self.render()
         if self.visible_space and self.work_tabs.currentIndex() != self.memory_tab:
             latest = next((run for run in reversed(self.visible_space["runs"])
@@ -1423,10 +1580,14 @@ class ResearchWorkspace(QWidget):
         self.show_sent_message(run, side=True)
 
     def show_sent_message(self, run, *, side=False):
+        if self.discussion_end is not None:
+            self.discussion_end = None
+            self.discussion_limit = 2
         self.work_tabs.setCurrentIndex(0)
         self.render()
         row = self.turn_rows[run["id"]][0]
         self.discussion_space.follow_message(row, bottom=side or self.is_research(run))
+        self.sync_turn_navigation()
 
     def submit_clarification(self, identifier, text):
         space = self.selected()
@@ -1526,10 +1687,9 @@ class ResearchWorkspace(QWidget):
         if old and not restart_node and old["status"] in ("已完成", "运行中", "等待补充"):
             return
         question = old["question"] if old else clarification or question
-        if old:
-            requested = [*old.get("requested_modes", ()), *old.get("requested_skills", ())]
         if not question:
             return
+        requested, paper_search, web_search = turn_request(question, requested, old=old, restart_node=restart_node)
         profile_id = self.models.currentData()
         profile = next((item for item in self.window.profile_config["profiles"] if item["id"] == profile_id),
                        self.window.config)
@@ -1544,20 +1704,19 @@ class ResearchWorkspace(QWidget):
         force_research = old.get("force_research", False) if old else "research_mode" in requested
         map_requested = mindmap_request(question) is not None
         catalog = not requested and not force_research and is_catalog_question(question)
-        if not catalog and not map_requested:
+        record_query = (not requested and not force_research and not (paper_search or web_search or restart_node)
+                        and not map_requested and search_provenance.asks_about_search(question))
+        if not catalog and not map_requested and not record_query:
             try:
                 research_engines.configure(self.window.library.root, config, old)
             except (OSError, ValueError) as exc:
                 self.window.error(f"无法启动研究。{exc}")
                 return
-        if not catalog and not config.get("model", "").strip():
+        if not catalog and not record_query and not config.get("model", "").strip():
             self.window.error("请在系统设置中配置研究使用的模型。")
             return
-        paper_search = (old.get("paper_search", old.get("academic", False))
-                        if old else "deep_search" in requested)
-        web_search = old.get("web_search", False) if old else "deep_search" in requested
         try:
-            key = "" if catalog else keyring.get_password(KEYRING_SERVICE, config.get("key_account", "api")) or ""
+            key = "" if catalog or record_query else keyring.get_password(KEYRING_SERVICE, config.get("key_account", "api")) or ""
         except Exception:
             self.window.error("无法读取模型密钥。")
             return
@@ -1621,7 +1780,7 @@ class ResearchWorkspace(QWidget):
             run = prepare_run(
                 space, sources, question, config, old=old, policy=policy, defer_versions=True,
                 restart_node=restart_node, command=command if restart_node else "",
-                requested_skills=requested, mention_text=original if requested else "",
+                requested_skills=requested, mention_text=original if requested and clarification is None else "",
                 memory_records=self.notebook.records(space),
                 capability_version=capabilities.version(settings),
                 preferences="" if catalog else self.preferences(),
@@ -1646,6 +1805,7 @@ class ResearchWorkspace(QWidget):
             run["usage_before"] = {}
         # Candidate excerpts stay out of the saved run until the worker checks source versions.
         candidates = run.pop("_pending_recall", [])
+        search_record = run.pop("_search_record", None)
         if restart_node:
             node = run["restart"]["node"]
             detail = f"{restart_label(node)} · 原任务 {old['id'][:8]} · 第 {run['epoch']} 次运行"
@@ -1677,6 +1837,8 @@ class ResearchWorkspace(QWidget):
         self._active_model = config, key
         self.refresh_sessions()
         worker_run = deepcopy(run)
+        if search_record is not None:
+            worker_run["_search_record"] = search_record
         if candidates:
             worker_run["_pending_recall"] = candidates
         job = ResearchJob((worker_run, sources, config, key, self.window.profile_config["theme"], limit))
@@ -1697,7 +1859,10 @@ class ResearchWorkspace(QWidget):
         run["trace"].append([datetime.now().isoformat(timespec="seconds"), message])
 
     def active_here(self):
-        return bool(self.active and self.selected() is self.active[0] and in_session(*self.active[:2]))
+        if not self.active:
+            return False
+        space, run, _ = self.active
+        return run is not None and self.selected() is space and in_session(space, run)
 
     def send_or_stop(self):
         if self.active_here():
@@ -1745,6 +1910,8 @@ class ResearchWorkspace(QWidget):
                 self.progress_refresh.start(32)
             return
         if kind == "chunk":
+            if not run.get("stream_answer") and self.active_here():
+                self.follow_turn(run, bottom=True)
             run["stream_answer"] = run.get("stream_answer", "") + value
             run["stream_dirty"] = True
             if not self.trace_refresh.isActive():
@@ -1780,7 +1947,7 @@ class ResearchWorkspace(QWidget):
             if not was_research and self.is_research(run) and self.active_here():
                 if self.detail_run and self.detail_run[0] is run and self.tabs.currentWidget() is self.trace:
                     self.select_detail_tab(self.workflow_panel)
-                self.follow_research(run, bottom=True)
+                self.follow_turn(run, bottom=True)
         elif kind == "checkpoint":
             run["evidence"] = value
             run["scanned"] += 1
@@ -1821,6 +1988,8 @@ class ResearchWorkspace(QWidget):
                 state["phase"] = status
             if hasattr(limit, "allowance"):
                 run.setdefault("workflow", {})["usage"] = limit.allowance.snapshot()
+                run["workflow"]["search_usage"] = limit.allowance.channel_usage()
+                run["workflow"]["search_responses"] = limit.allowance.search_responses()
             run["status"] = status
             run.pop("trace_anchors", None)
             if status in ("已停止", "失败", "达到时间上限") and run.get("workflow"):
@@ -1830,12 +1999,15 @@ class ResearchWorkspace(QWidget):
             run["answer"] = answer or run["answer"] or run.get("stream_answer", "")
             run.pop("stream_answer", None)
             run.pop("stream_dirty", None)
+            record = search_provenance.run_receipt(run)
+            if record["calls"] or record["refs"]:
+                self.append_trace(run, search_provenance.SUMMARY + " · " + search_provenance.summary_text(record), node_id)
             self.append_trace(run, status, node_id)
             for message in run.get("interactions", []):
                 message.setdefault("reply", "本轮研究已结束，追问未完成。")
             if self.active_here():
                 if self.is_research(run):
-                    self.follow_research(run, bottom=False)
+                    self.follow_turn(run, bottom=False)
                 if self.work_tabs.currentIndex() != 0 and run["id"] in self.turn_rows:
                     self.bind_thinking(self.turn_rows[run["id"]][-1], run)
             self._active_model = None
@@ -1872,11 +2044,22 @@ class ResearchWorkspace(QWidget):
                     and self.composer.toPlainText().strip() == command and not limit.revoked):
                 self.start()
 
-    def follow_research(self, run, *, bottom):
+    def follow_turn(self, run, *, bottom):
         scroll = self.discussion_space
         row = self.turn_rows.get(run["id"])
         if row and scroll.anchor and scroll.anchor[0] is row[0]:
             scroll.follow_message(row[0], bottom=bottom)
+
+    def track_live_scroll(self):
+        area = self.discussion_space
+        bar = area.verticalScrollBar()
+        if self.discussion_end is not None or bar.isSliderDown() or not area.isVisible() or not self.active_here():
+            return
+        if bar.value() < bar.maximum():
+            if area.anchor and area.anchor[1]:
+                area.stop_following()
+        elif not area.anchor:
+            area.follow_bottom()
 
     def refresh_progress(self):
         if not self.active_here():
@@ -2058,6 +2241,17 @@ class ResearchWorkspace(QWidget):
         run = next((r for r in space["runs"] if r["id"] == run_id and in_session(space, r)), None)
         if not run:
             return
+        if isinstance(target, tuple) and target[0] == "trace":
+            index = target[1]
+            if not 0 <= index < len(run["trace"]):
+                return
+            self.expanded_trace.add((run_id, index))
+            self.show_detail((run, None, None), self.trace)
+            node = run.get("trace_nodes", {}).get(str(index))
+            if node:
+                self.select_trace_node(node, toggle=False)
+            self.trace.reveal_event(index)
+            return
         tasks = (run.get("workflow") or {}).get("tasks", [])
         if isinstance(target, tuple):
             # Legacy runs may retain the answer without the original call.
@@ -2118,8 +2312,90 @@ class ResearchWorkspace(QWidget):
         super().showEvent(event)
         # The workspace can be populated before its stacked page has a real
         # viewport. Short turns may not have produced a scrollbar at all.
-        if self.has_earlier_turns and not self.discussion_space.verticalScrollBar().maximum():
-            self.load_earlier_turns()
+        if not self.discussion_space.verticalScrollBar().maximum():
+            self.load_more_turns()
+
+    def turn_excerpt(self, run):
+        state = run.get("workflow") or {}
+        if self.is_research(run):
+            # Only show an answer that can also appear in the discussion.
+            if run["status"] not in ("已完成", "部分完成") or (
+                    state.get("requirements") and not state.get("publication")):
+                return task_preview(state.get("withheld") or state.get("stop_reason") or run["status"])
+            return task_preview(run.get("answer") or run["status"])
+        ask = state.get("ask_user") or {}
+        return task_preview(ask.get("question") or run.get("stream_answer") or run.get("answer")
+                            or run["status"])
+
+    def toggle_turn_bookmark(self, identifier):
+        space = self.selected()
+        if not space or identifier not in self.turn_navigation.indices:
+            return
+        session = current_session(space)
+        previous = session.get("bookmarked_runs")
+        updated = list(previous or ())
+        if identifier in updated:
+            updated.remove(identifier)
+        else:
+            updated.append(identifier)
+        if updated:
+            session["bookmarked_runs"] = updated
+        else:
+            session.pop("bookmarked_runs", None)
+        if not self.save():
+            if previous is None:
+                session.pop("bookmarked_runs", None)
+            else:
+                session["bookmarked_runs"] = previous
+        self.turn_navigation.set_bookmarks(session.get("bookmarked_runs", ()))
+
+    def jump_to_turn(self, identifier, *, show_details=True):
+        space = self.selected()
+        nav = self.turn_navigation
+        index = nav.indices.get(identifier)
+        if not space or index is None or self.work_tabs.currentIndex() != 0:
+            return
+        run = nav.runs[index]
+        if not in_session(space, run):
+            return
+        self.discussion_loader.stop()
+        area = self.discussion_space
+        area.stop_following()
+        if identifier not in self.turn_rows:
+            # Mount a small neighborhood even when jumping hundreds of turns.
+            self.discussion_end = min(len(nav.runs), index + 3)
+            self.discussion_limit = 4
+            self.render_discussion(space)
+        row = self.turn_rows[identifier][0]
+        area.follow_message(row, align_question=True)
+        area.reveal_message()
+        row.findChild(DiscussionQuestion).highlight()
+        nav.set_current(identifier)
+        if show_details:
+            self.show_detail((run, None, None), self.default_detail(run), reveal=False)
+        self.request_more_turns()
+
+    def sync_turn_navigation(self):
+        area = self.discussion_space
+        if not self.turn_rows or not area.isVisible():
+            return
+        bar = area.verticalScrollBar()
+        if area.anchor and area.anchor[0] is not area.widget() and area.anchor[2] is None:
+            target = area.anchor[0]
+        elif bar.value() == bar.maximum():
+            target = self.turn_layout.itemAt(len(self.turn_rows)-1).widget()
+        else:
+            # Avoid walking every mounted row for each pixel of a trackpad gesture.
+            left, right = 0, len(self.turn_rows)
+            while left+1 < right:
+                middle = (left+right)//2
+                if self.turn_layout.itemAt(middle).widget().y() <= bar.value() + 50:
+                    left = middle
+                else:
+                    right = middle
+            target = self.turn_layout.itemAt(left).widget()
+        if target:
+            self.turn_navigation.set_current(target.turn_id)
 
     def needs_earlier_turns(self):
         area = self.discussion_space
@@ -2130,12 +2406,26 @@ class ResearchWorkspace(QWidget):
             return True
         return not area.anchor and bar.value() < min(bar.maximum(), area.viewport().height() // 2)
 
-    def request_earlier_turns(self):
+    def needs_later_turns(self):
+        area = self.discussion_space
+        if self.discussion_end is None or not area.isVisible():
+            return False
+        bar = area.verticalScrollBar()
+        return bar.maximum() - bar.value() < area.viewport().height() // 2
+
+    def request_more_turns(self):
         # Defer insertion until the current wheel/slider event has finished.
-        if self.needs_earlier_turns() and not self.discussion_loader.isActive():
+        if not self.discussion_loader.isActive() and (self.needs_earlier_turns() or self.needs_later_turns()):
             self.discussion_loader.start(0)
 
-    def load_earlier_turns(self):
+    def load_more_turns(self):
+        if self.needs_later_turns():
+            count = min(2, len(self.turn_navigation.runs) - self.discussion_end)
+            self.discussion_end += count
+            self.discussion_limit += count
+            self.render_discussion(self.selected())
+            self.request_more_turns()
+            return
         if not self.needs_earlier_turns():
             return
         area = self.discussion_space
@@ -2172,32 +2462,74 @@ class ResearchWorkspace(QWidget):
             self._report_project = project
         return capabilities.saved_report_tools(run, self._report_auto) & self._report_allowed
 
+    # Cache widgets on the GUI thread. Hidden rows stay parented to the
+    # conversation but never participate in its geometry or active turn map.
+    RECENT_TURN_LIMIT = 16
+
+    def discard_recent_turns(self, project=None, session=None):
+        for key in list(self._recent_turns):
+            if (project is None or key[0] == project) and (session is None or key[1] == session):
+                self._recent_turns.pop(key)[0].deleteLater()
+
+    def park_discussion(self):
+        space = self.visible_space
+        runs = space["runs"] if any(space is item for item in self.spaces) else []
+        for widgets in sorted(self.turn_rows.values(), key=lambda item: item[-1].run_index):
+            row, _, _, _, card = widgets
+            self.turn_layout.removeWidget(row)
+            row.hide()
+            index = card.run_index
+            thinking = getattr(card, "thinking", None)
+            if (index >= len(runs) or runs[index] is not card.run or card.clarification
+                    or card.run["status"] in ("运行中", "等待补充")
+                    or (thinking and thinking.toggle.isChecked())):
+                row.deleteLater()
+                continue
+            key = space["id"], self.visible_session, card.run["id"]
+            self._recent_turns[key] = widgets
+        self.turn_rows.clear()
+        while len(self._recent_turns) > self.RECENT_TURN_LIMIT:
+            self._recent_turns.pop(next(iter(self._recent_turns)))[0].deleteLater()
+
     def render_discussion(self, space):
         scroll = self.discussion_space.verticalScrollBar()
         position_before_render = scroll.value()
         runs = space["runs"] if space else []
         visible = [(i, run) for i, run in enumerate(runs) if in_session(space, run)]
-        identifiers = {run["id"] for _, run in visible}
+        sessions = space.get("sessions", ()) if space else ()
+        session = next((s for s in sessions if s["id"] == space.get("session_id")), {})
+        self.turn_navigation.set_turns([run for _, run in visible], session.get("bookmarked_runs", ()))
+        latest_index = visible[-1][0] if visible else None
+        if self.discussion_end is not None and self.discussion_end >= len(visible):
+            self.discussion_end = None
+        if self.discussion_end is not None:
+            visible = visible[:self.discussion_end]
+        identifiers = {run["id"] for _, run in visible[-self.discussion_limit:]}
         for identifier in self.turn_rows.keys() - identifiers:
             self.discussion_space.stop_following()
-            row, *_ = self.turn_rows.pop(identifier)
+            row, _, _, _, card = self.turn_rows.pop(identifier)
+            if card.clarification and identifier in self.turn_navigation.indices:
+                choices = card.clarification
+                self.drafts[(space["id"], self.visible_session, identifier)] = (choices.selected, choices.entry.text())
             self.turn_layout.removeWidget(row)
             row.hide()
             row.deleteLater()
-        # Fill the first viewport from the tail before Qt can paint it. Older
-        # messages stay unmounted until the reader approaches the top.
+        # Fill the viewport from the latest turn or the neighborhood of a jump.
         self.has_earlier_turns = False
+        # A single report often fills the viewport. Measure it first instead
+        # of laying out another long answer that may be entirely off screen.
+        if self.open_at_bottom and self.discussion_limit == 2 and len(visible) > 1:
+            latest = visible[-1][1]
+            if latest.get("answer") and (self.has_report(latest) or latest.get("answer_layout")):
+                self.discussion_limit = 1
         batch = visible[-self.discussion_limit:]
         while True:
-            self.render_discussion_batch(space, batch, visible[-1][0] if visible else None)
-            self.turn_layout.activate()
-            # Let QScrollArea size its content to the new layout now. Otherwise
-            # the old height can squeeze the action row into a wrapped reply.
-            QApplication.sendEvent(self.discussion_space, QEvent(QEvent.Type.LayoutRequest))
+            self.render_discussion_batch(space, batch, latest_index)
             if len(visible) <= self.discussion_limit or scroll.maximum() or not self.discussion_space.isVisible():
                 break
-            batch = visible[-self.discussion_limit - 2:-self.discussion_limit]
-            self.discussion_limit += 2
+            count = min(2, self.discussion_limit)
+            batch = visible[-self.discussion_limit - count:-self.discussion_limit]
+            self.discussion_limit += count
         self.has_earlier_turns = len(visible) > self.discussion_limit
         self.sync_discussion_actions()
         if self.open_at_bottom and space is self.visible_space:
@@ -2207,16 +2539,27 @@ class ResearchWorkspace(QWidget):
             self.discussion_space.schedule_reveal()
         else:
             scroll.setValue(position_before_render)
+        self.sync_turn_navigation()
 
     def render_discussion_batch(self, space, batch, latest):
+        mounting = []
         for order, (index, run) in enumerate(batch):
             identifier = run["id"]
             if identifier not in self.turn_rows:
+                key = space.get("id"), space.get("session_id", "default"), identifier
+                cached = self._recent_turns.pop(key, None)
+                if cached is not None:
+                    if cached[-1].run is run and cached[-1].run_index == index:
+                        self.turn_rows[identifier] = cached
+                        self.turn_layout.insertWidget(order, cached[0])
+                    else:
+                        cached[0].deleteLater()
+            if identifier not in self.turn_rows:
                 row = QWidget()
+                row.turn_id = identifier
                 layout = QVBoxLayout(row)
                 layout.setContentsMargins(0, 4, 0, 4)
-                question = DiscussionQuestion(run.get("restart", {}).get("command") or
-                                              run.get("mention_text") or run["question"])
+                question = DiscussionQuestion(turn_question(run))
                 question.setObjectName("ResearchQuestionBubble")
                 question.setMaximumWidth(720)
                 question.setTextFormat(Qt.TextFormat.PlainText)
@@ -2240,10 +2583,7 @@ class ResearchWorkspace(QWidget):
                 content.setContentsMargins(12, 10, 12, 10)
                 agent.addWidget(card, 1)
                 layout.addLayout(agent)
-                reply = WrappedOverviewLabel()
-                reply.setTextFormat(Qt.TextFormat.RichText)
-                reply.setWordWrap(True)
-                reply.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+                reply = DiscussionReply()
                 reply.linkActivated.connect(lambda target: self.open_detail(QUrl(target)))
                 content.addWidget(reply)
                 card.clarification = None
@@ -2279,6 +2619,7 @@ class ResearchWorkspace(QWidget):
                     widget.installEventFilter(self.discussion_space)
                 self.turn_rows[identifier] = row, reply, toggle, trace, card
             row, reply, toggle, trace, card = self.turn_rows[identifier]
+            card.run = run
             card.run_index = index
             research = self.is_research(run)
             style = "ResearchDiscussionReply" if research else "ResearchPlainReply"
@@ -2307,10 +2648,10 @@ class ResearchWorkspace(QWidget):
                 connection = any("ConnectError" in event for _, event in run.get("trace", []))
                 reason = run.get("answer") or ("连接模型服务失败，请检查网络、DNS、代理和 API 地址。"
                                                if connection else "本轮请求失败，请查看执行追踪。")
-                actions = link("查看 Trace", f"research-trace:{index}")
+                actions = [link("查看 Trace", f"research-trace:{index}")]
                 if not self.active:
-                    actions += "　" + link("重试", f"research-resume:{index}")
-                reply.setText(plain(reason) + f"<p>{actions}</p>")
+                    actions.append(link("重试", f"research-resume:{index}"))
+                reply.setText(plain(reason) + "<p>" + " &nbsp;·&nbsp; ".join(actions) + "</p>")
             elif ask:
                 options = ask.get("options", [])
                 message = plain(ask["question"])
@@ -2366,7 +2707,21 @@ class ResearchWorkspace(QWidget):
             show_figures(card, run.get("evidence", ()) if run["status"] == "已完成" else ())
             # insertWidget normally queues show(), too late for first-frame sizing.
             if row.isHidden():
+                labels = row.findChildren(DiscussionReply)
+                mounting.extend(labels)
+                for label in labels:
+                    label.mounting = True
+                width = self.discussion_space.viewport().width()
+                margins = self.turn_layout.contentsMargins()
+                row.resize(max(1, width - margins.left() - margins.right()), row.height())
                 row.show()
+                row.layout().activate()
+        self.turn_layout.activate()
+        # Finish sizing the scroll area before painting the action bar or
+        # deciding whether another batch of older messages fits.
+        QApplication.sendEvent(self.discussion_space, QEvent(QEvent.Type.LayoutRequest))
+        for label in mounting:
+            label.mounting = False
 
     @staticmethod
     def add_mindmap(card, root):
@@ -2421,16 +2776,12 @@ class ResearchWorkspace(QWidget):
                 browser.anchorClicked.connect(self.open_detail)
                 browser.figurePreviewRequested.connect(self.window.show_figure_preview)
                 if "```mermaid" in markdown:
-                    browser.setToolTip("双击图示放大查看")
+                    browser.setToolTip("双击图示放大查看" if webengine_available() else "静态预览显示 Mermaid 源文")
                 browser.set_markdown(CITATION.sub(
                     lambda m: self.citation_markdown(index, int(m[1]), labels.get(int(m[1]), m[0])), markdown))
                 return browser
-            label = WrappedOverviewLabel()
-            label.setWordWrap(True)
+            label = DiscussionReply()
             label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-            label.setTextFormat(Qt.TextFormat.RichText)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction |
-                                          Qt.TextInteractionFlag.TextSelectableByMouse)
             label.linkActivated.connect(lambda url: self.open_detail(QUrl(url)))
             markup = markdown_html(markdown, {}, {}, renderer=None)
             if report:
@@ -2633,7 +2984,7 @@ class ResearchWorkspace(QWidget):
     def render_chat(self):
         space = self.selected()
         tab = self.work_tabs.currentIndex()
-        if tab != 0:
+        if tab != 0 and not self.active_here():
             self.discussion_space.stop_following()
         self.report_history.setVisible(tab == 2 and self.report_turn is None)
         self.chat.setVisible(tab == 3)
@@ -2845,9 +3196,8 @@ class ResearchWorkspace(QWidget):
             return
         if scheme == "research-trace":
             if self.is_research(run) and self.work_tabs.currentIndex() != 0:
-                self.discussion_limit = max(self.discussion_limit, len(space["runs"]) - index)
                 self.work_tabs.setCurrentIndex(0)
-                self.discussion_space.follow_message(self.turn_rows[run["id"]][0])
+                self.jump_to_turn(run["id"], show_details=False)
             previous_key = self.trace.path_focus
             previous_id = self.detail_run[0].get("parent") if self.detail_run else None
             self.show_detail((run, None, None), self.trace)
@@ -2964,6 +3314,29 @@ class ResearchWorkspace(QWidget):
             run = parent
         return models
 
+    def recall_text(self, run, index, details):
+        # Resolve excerpts only for the expanded event, and only from its own
+        # session. A restart can also contain a previous run's recall event.
+        recalled = run.get("recalled") or ()
+        labels = [f"{item['kind']}（{item['run'][:8]}）" for item in recalled
+                  if isinstance(item, dict) and item.get("kind") and item.get("run")]
+        if (not labels or len(labels) != len(recalled) or "、".join(labels) != details
+                or index < run.get("restart", {}).get("offset", 0)):
+            return details.replace("）、", "）\n")
+        records = self.notebook.records(self.selected())
+        sources = {item["run"] for item in recalled}
+        excerpts = {}
+        for rid in sources:
+            record = records.get(rid)
+            if record and record["session"] == run.get("session_id", "default"):
+                for entry in record["items"]:
+                    excerpts[(rid, entry["id"])] = entry["text"]
+        lines = []
+        for number, (label, item) in enumerate(zip(labels, recalled), 1):
+            excerpt = excerpts.get((item["run"], item.get("id")))
+            lines.append(f"{number}. {label}" + ("\n" + excerpt if excerpt else ""))
+        return "\n\n".join(lines)
+
     def render_trace(self, run):
         events = []
         models = self.trace_models(run)
@@ -2982,8 +3355,17 @@ class ResearchWorkspace(QWidget):
         for recorded in usage_by_event.values():
             for key, value in recorded.items():
                 totals[key] = totals.get(key, 0) + value
+        search_index = search_provenance.summary_event(run)
         for index, (timestamp, message) in enumerate(run["trace"]):
             stage, _, details = message.partition(" · ")
+            if index == search_index:
+                stage = search_provenance.SUMMARY
+                tag = search_provenance.summary_text(search_provenance.run_receipt(run))
+                if (run["id"], index) in self.expanded_trace:
+                    extra = search_provenance.details_text(run)
+                    details = tag + "\n" + extra
+                else:
+                    details = tag
             active = run["status"] == "运行中" and index == last
             node = nodes.get(owners.get(str(index)))
             if node:
@@ -3020,7 +3402,8 @@ class ResearchWorkspace(QWidget):
             events.append((stage, timestamp[11:], elapsed, details, expanded, symbol, usage, str(index) in models, active, terminal))
         self.trace.show_events(f"Run {run['id'][:8]}", run["status"], events,
                                trace[order[0]][0] if events else "", trace[last][0] if events else "",
-                               layers=layers, owners=owners, run_id=run["id"], totals=totals, time_order=order)
+                               layers=layers, owners=owners, run_id=run["id"], totals=totals, time_order=order,
+                               recall_text=lambda i, details: self.recall_text(run, i, details))
 
     def open_model_call(self, index):
         if not self.detail_run:
@@ -3268,6 +3651,9 @@ class ResearchWorkspace(QWidget):
             self.pdf_status.setText("原文 PDF 无法读取。")
 
     def start_browser_download(self, source):
+        if not webengine_available():
+            self.set_download_status("当前环境无法启动内置浏览器，请在浏览器中打开论文并下载 PDF。")
+            return
         if self.pdf_downloader is None:
             from lumileaf.ui.research_download import ResearchDownload
             self.pdf_downloader = ResearchDownload(self.window.library.root, self.pdf_panel)
